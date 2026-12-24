@@ -112,12 +112,12 @@ static int  whole_f;
 static word whole_changes;
 
 /* ---- requests */
-static byte equal(const byte __far *a, const byte *b, word n)
+static word wait_req(void)
 {
-    while (n--)
-        if (*a++ != *b++)
-            return 0;
-    return 1;
+    while (req.state != R_DONE)
+        if (!online())
+            return DEAD;
+    return 0;
 }
 
 /* The parameters are in head[], the answer goes to answer[]; 0, an error code or DEAD.
@@ -133,9 +133,8 @@ static word call(byte type, byte nhead, const byte __far *data, word ndata)
     if (req.state == R_WAIT) {
         same = type == req.type && nhead == req.nhead && ndata == req.ndata && equal(head, req.head, nhead)
                && equal(data, sent_path, ndata);
-        while (req.state != R_DONE)
-            if (!online())
-                return DEAD;
+        if (wait_req())
+            return DEAD;
         if (!same && !req.error && (req.type == OPEN || req.type == LOCK)) {
             if (req.type == OPEN) {
                 handle = *(word *) reply;
@@ -147,9 +146,8 @@ static word call(byte type, byte nhead, const byte __far *data, word ndata)
                 req.type = UNLOCK;
             req.ndata = 0;
             link_send(&req);
-            while (req.state != R_DONE)
-                if (!online())
-                    return DEAD;
+            if (wait_req())
+                return DEAD;
         }
     }
     if (!same) {
@@ -161,9 +159,8 @@ static word call(byte type, byte nhead, const byte __far *data, word ndata)
         req.max    = sizeof(reply);
         if (start(&req, type, nhead))
             return DEAD;
-        while (req.state != R_DONE)
-            if (!online())
-                return DEAD;
+        if (wait_req())
+            return DEAD;
     }
     e = req.error;
     answer_length = req.got;
@@ -764,7 +761,7 @@ static word next_entry(const struct source *from, word *index, const byte __far 
     for (;;) {
         e = get_page(&dir_page, from, *index >> 4);
         if (e)
-            return e == 6 ? E_NOMORE : e;
+            return e == E_HANDLE ? E_NOMORE : e;
         if (((*index & 15) + 1) * 32 > dir_page.len)
             return E_NOMORE;
         x = (struct entry *) dir_page.data + (*index & 15);
@@ -1337,14 +1334,17 @@ static byte flush(byte function)
     return sent_state(only);
 }
 
+/* info.link is link_state, so these must be the same; else this does not compile */
+typedef char link_as_in_ecnet_h[LINK_CALL == EC_CALLING && LINK_UP == EC_CONNECTED && LINK_DEAD == EC_NOLINE
+                                && LINK_DIAL == EC_REDIAL && LINK_HELLO == EC_LOGIN ? 1 : -1];
+
 static byte api(void)
 {
     byte function = (byte) regs.ax, r;
-    word n;
     struct ofile *f;
 
     if (function == EC_INFO) {
-        info.link     = link_state == LINK_UP ? LINK_UP : link_hurry ? EC_REDIAL : link_hold ? EC_HUNGUP : link_state;
+        info.link     = link_state == LINK_UP ? EC_CONNECTED : link_hurry ? EC_REDIAL : link_hold ? EC_HUNGUP : link_state;
         info.files    = info.waiting = info.dirty = 0;
         for (f = ofiles; f < ofiles + NOPEN; f++)
             if (f->state == F_OPEN) {
@@ -1365,10 +1365,7 @@ static byte api(void)
         info.cache    = cache_on ? 1 : info.cache ? 2 : 0;
         info.hits     = cache_stat.hits;
         info.misses   = cache_stat.misses;
-        info.pages    = 0;
-        if (cache_on)
-            for (n = 0; n < PAGES; n++)
-                info.pages += pg_file[n] != 0;
+        info.pages    = cache_on ? cache_pages() : 0;
         regs.bx = EC_MAGIC;
         regs.es = FP_SEG((void __far *) &info);
         regs.di = (word) &info;
@@ -1383,8 +1380,7 @@ static byte api(void)
         regs.cx = r = 0;
         if (cache_on) {
             cache_empty();
-            for (n = 0; n < PAGES; n++)
-                regs.cx += pg_file[n] != 0;
+            regs.cx = cache_pages();
         }
     } else if (function == EC_HANGUP) {
         r = busy((byte) regs.bx);

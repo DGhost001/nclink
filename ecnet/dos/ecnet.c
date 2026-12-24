@@ -168,7 +168,7 @@ static int status(void)
         put(" from the server\r\n");
     } else
         put(i->cache ? "off after a disk error\r\n" : "none\r\n");
-    return i->link == LINK_UP ? 0 : 1;
+    return i->link == EC_CONNECTED ? 0 : 1;
 }
 
 static void hangup(void)
@@ -201,8 +201,8 @@ static int unload(int force)
     r.bx = force;
     multiplex(&r);
     if ((byte) r.ax) {
-        put((byte) r.ax == 2 ? "Files are open on the network drive.\r\n"
-            : (byte) r.ax == 3 ? "Without a connection, files that were not sent yet would be lost. ECNET /U /F does it anyway.\r\n"
+        put((byte) r.ax == EC_NOT_OPEN ? "Files are open on the network drive.\r\n"
+            : (byte) r.ax == EC_NOT_SENT ? "Without a connection, files that were not sent yet would be lost. ECNET /U /F does it anyway.\r\n"
                              : "Another program was loaded after ECNET. Remove that one first.\r\n");
         return 1;
     }

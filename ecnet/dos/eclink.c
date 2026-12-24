@@ -16,7 +16,6 @@
 #define F_ERROR 8
 
 #define WINDOW  4
-#define TPS     18                  /* ticks per second, rounded down */
 #define RTO     (2 * TPS)
 #define RTO_MAX (8 * TPS)
 #define DEAD    (30 * TPS)

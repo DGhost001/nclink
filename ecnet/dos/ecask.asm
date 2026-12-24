@@ -26,7 +26,6 @@ INTACK  equ 3ECh
 
 RR0_RX  equ 01h
 RR0_TX  equ 04h
-RR0_DCD equ 08h
 RR0_CTS equ 20h
 WR5     equ 0E8h                ; DTR, 8 bits, transmitter on; RTS is 02h
 
@@ -46,7 +45,7 @@ W_TICK  equ 4
         group DGROUP _DATA _BSS
         segment _TEXT public align=1 class=CODE
 
-        global _ask_on, _ask_off, _ask_kick, _ask_pump, _ask_lines, _ask_find_askorg
+        global _ask_on, _ask_off, _ask_pump, _ask_lines, _ask_find_askorg
         global _tx_flush
         global _rx_getc, _rx_flush, _rx_frame, _tx_putc, _tx_used, _tx_frame, _far_copy
         global _ask_stat, _ask_flow, _ticks, _fbuf, _crc_hi, _crc_lo, _stuff
@@ -76,7 +75,6 @@ oldmask resb 1
 _ticks  resw 1
 ; struct ask_stat in eclink.h
 _ask_stat:
-st_ints resw 1
 st_over resw 1                  ; characters the SIO lost
 st_ring resw 1                  ; characters the ring had no room for
 st_dep  resw 5                  ; interrupts that found 0, 1, 2, 3, more characters
@@ -103,7 +101,6 @@ isr:    push ax
         push ds
         mov ax,DGROUP
         mov ds,ax
-        inc word [st_ints]
         mov dx,INTACK
         in al,dx
         and al,0Eh

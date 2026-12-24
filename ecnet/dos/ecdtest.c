@@ -11,20 +11,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define DETAIL        const char *
+#define DETAIL_FORMAT "%s"
+#include "ectests.h"
 
 typedef unsigned char byte;
 
-static unsigned errors, files, dirs;
+static unsigned files, dirs;
 static char     a[24576], b[24576];
 static char    *drive, *ref;
-
-static void check(int ok, const char *what, const char *name)
-{
-    if (!ok) {
-        printf("*** WRONG: %s: %s (error %d)\n", what, name, _doserrno);
-        errors++;
-    }
-}
 
 /* random pieces from random places, then once from start to end */
 static void compare(const char *n, const char *r, unsigned long size)
@@ -213,8 +208,8 @@ int main(int argc, char **argv)
             _dos_read(f, a, 100, &n);
         while (n);
         total = tell(f);
-        t = *(volatile unsigned __far *) MK_FP(0x40, 0x6C);
-        while (tell(f) < total + 4 && *(volatile unsigned __far *) MK_FP(0x40, 0x6C) - t < 1800)
+        t = TICKS;
+        while (tell(f) < total + 4 && TICKS - t < 1800)
             if (_dos_read(f, a, 100, &n) == 0 && n)
                 printf("grown by %.*s\n", n, a);
         printf("now %lu\n", (unsigned long) tell(f));
@@ -240,10 +235,10 @@ int main(int argc, char **argv)
     check(spawnl(P_WAIT, p, p, "/X", NULL) == 77, "run a program", p);
     sprintf(p, "%s\\BIG.BIN", drive);
     if (_dos_open(p, O_RDONLY, &f) == 0) {
-        t = *(volatile unsigned __far *) MK_FP(0x40, 0x6C);
+        t = TICKS;
         while (_dos_read(f, a, sizeof(a), &n) == 0 && n)
             total += n;
-        t = *(volatile unsigned __far *) MK_FP(0x40, 0x6C) - t;
+        t = TICKS - t;
         _dos_close(f);
         printf("speed %lu bytes/s\n", total * 182 / 10 / (t ? t : 1));
     }

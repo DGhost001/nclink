@@ -143,6 +143,7 @@ switching the computer off.
 | `ectest.c` | `ECTEST`: test of the line: speed, errors, CPU load |
 | `ecdtest.c` | `ECDTEST N: C:\REF`: compares the drive with a copy of the served folder |
 | `ecwtest.c` | `ECWTEST N:\W C:\W`: writes, renames, locks... on the drive and on a local one and compares |
+| `ectests.h` | what the test programs share |
 | `emutest.py` | runs these in the emulated EC 1834, also with a bad or slow line |
 | `ecatest.c` | `ECATEST N:\`: the interface for programs; `ECATEST N:\ A` and `B` on two computers |
 | `emuwrite.py` | what becomes of files when the power, the line or the server's disk fails, or others change them; `ECATEST` |

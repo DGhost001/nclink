@@ -20,7 +20,7 @@ ECATEST.EXE: ecatest.o
 ECDTEST.EXE ECWTEST.EXE ECATEST.EXE:
 	$(BIN)/wlink option quiet option map=$(<:.o=.map) system dos option stack=4k name $@ file $<
 
-%.o: %.c eclink.h ecredir.h ecnet.h eccache.h ecfile.h
+%.o: %.c eclink.h ecredir.h ecnet.h eccache.h ecfile.h ectests.h
 	$(BIN)/wcc $(CFLAGS) -fo=$@ $<
 %.o: %.asm
 	nasm -f obj $(TINY:%=-DPAGES=64 -DFILES=8) -o $@ $<

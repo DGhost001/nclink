@@ -9,7 +9,6 @@
 
 #define DEAD  0xFF00            /* not an error code: the line is dead */
 
-#define E_FUNCTION 0x01
 #define E_NOFILE   0x02
 #define E_NOPATH   0x03
 #define E_HANDLES  0x04
@@ -98,7 +97,7 @@ extern struct ec_sent { word waiting, failed, conflicts; char name[13]; } sent;
 extern volatile word changes;   /* INVALIDATEs, counted by the interrupt part */
 void changed(dword id);         /* for it */
 byte online(void);              /* waits for a call that is under way */
-word work(void);                /* one step; DEAD if nothing can be done because the line is dead */
+void work(void);                /* one step */
 word ready(struct ofile *e);    /* the handle is good */
 word reach(struct ofile *e, byte want);
 word closings(void);            /* waits until all files that were closed are on the server */

@@ -399,7 +399,6 @@ static void job_done(void)
     struct ofile *e = job_file;
     const byte    error = job.error;
     const dword   size = *(dword *) (job_answer + 12);
-    byte          i;
 
     job_file = 0;
     if (error == E_GONE)
@@ -437,14 +436,8 @@ static void job_done(void)
                 e->cut    = e->limit;
             }
             cache_again(e->f);
-        } else {
-            const byte *md5 = cache_record(e->f)->md5;
-
-            for (i = 0; i < 16 && md5[i] == job_answer[16 + i]; i++)
-                ;
-            if (i < 16)
-                e->flags |= CHANGED;
-        }
+        } else if (!equal(cache_record(e->f)->md5, job_answer + 16, 16))
+            e->flags |= CHANGED;
         return;
     case J_CUT:
         e->flags &= ~CUT;
@@ -508,7 +501,7 @@ static void answers(void)
 }
 
 /* ---- called again and again */
-word work(void)
+void work(void)
 {
     struct ofile *e;
 
@@ -565,7 +558,6 @@ word work(void)
     for (e = ofiles; e < ofiles + NOPEN; e++)
         if (e->state && (e->want || e->flying || (e->flags & (STALE | CUT))))
             work_left = 1;
-    return 0;
 }
 
 void __cdecl background(void)

@@ -367,25 +367,28 @@ def same_trees(name):
     return out
 
 
+def memory(log):
+    """[] if as much memory is free after unloading as before, else what is wrong"""
+    free = [l for l in log.split('\n') if l.startswith('free ')]
+    return [] if len(free) == 2 and free[0] == free[1] else [f'memory before and after: {free}']
+
+
 def check_drive(log, listing):
     """what is wrong in the output of the batch file"""
     log = log.replace('\r', '')
     if a.part == 5:
         bad = [l for l in log.split('\n') if 'WRONG' in l] + [w for w in ('All right.', 'ECNET is unloaded', 'result 0') if w not in log]
-        free = [l for l in log.split('\n') if l.startswith('free ')]
-        return bad + (['memory'] if len(free) != 2 or free[0] != free[1] else []) + same_trees('W')
+        return bad + memory(log) + same_trees('W')
     if a.part == 4:
-        free = [l for l in log.split('\n') if l.startswith('free ')]
         return [w for w in ('wants another password', 'This drive letter is in use', 'No connection', 'ECNET is not loaded',
                             'Drive G: is connected', 'grown by a\ngrown by b\ngrown by c\ngrown by d\nnow 27\n', 'ECNET is unloaded')
-                if w not in log] + (['memory'] if len(free) != 2 or free[0] != free[1] else [])
+                if w not in log] + memory(log)
     if a.part == 3:
-        free = [l for l in log.split('\n') if l.startswith('free ')]
         return [w for w, ok in (('questions: ' + ''.join(asked), asked == list('wua')), ('state', 'connection lost' in log),
                                 ('a cached file', from_disk('::COPIES/HELLO.TXT') == from_disk('::REF/HELLO.TXT') != b''),
                                 ('the cached directory', log.count('HELLO    TXT') == 2),
-                                ('unloading', 'ECNET is unloaded' in log), ('memory', len(free) == 2 and free[0] == free[1]),
-                                ('ECDTEST was not ended', 'files,' not in log)) if not ok]
+                                ('unloading', 'ECNET is unloaded' in log),
+                                ('ECDTEST was not ended', 'files,' not in log)) if not ok] + memory(log)
     bad = [l for l in log.split('\n') if 'WRONG' in l]
     if a.batch:
         return [] if 'ecdtest N:' not in open(a.batch).read() or 'All right.' in log and not bad else bad or ['ECDTEST']
@@ -393,9 +396,7 @@ def check_drive(log, listing):
         bad.append('the listing differs: ' + str(set(listing) ^ {l for l in log.split('\n') if l.startswith('= ')}))
     if a.part != 2 and 'All right.' not in log:
         bad.append('ECDTEST did not end well')
-    free = [l for l in log.split('\n') if l.startswith('free ')]
-    if len(free) != 2 or free[0] != free[1]:
-        bad.append(f'memory before and after: {free}')
+    bad += memory(log)
     wanted = ['ECNET is not loaded', 'Drive N: is connected', 'already loaded', 'ECNET is unloaded']
     if a.part == 1:
         return bad + ['missing: ' + w for w in wanted if w not in log]

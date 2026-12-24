@@ -4,7 +4,6 @@
  * ecmodem.c - ECNET for DOS: dialing with AT commands (Zimodem, 86Box) */
 #include "eclink.h"
 
-#define TPS 18
 
 char modem_text[64];
 static char line[64];

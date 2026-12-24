@@ -25,8 +25,6 @@ static struct file_rec frecs[4];        /* one sector of file records */
 static word            frecs_at;
 static word            hint;            /* where the search for free slots goes on */
 
-#define BIT(s)   (1 << ((s) & 7))
-#define IS_OLD(s) (pg_old[(s) >> 3] & BIT(s))
 /* With a page that was written here the bit has another meaning: only a part of it is to be sent. */
 #define DIRTY(s)  (pg_stamp[s] >= S_SENT)
 #define DOUBT(s)  (IS_OLD(s) && !DIRTY(s))
@@ -35,6 +33,16 @@ static word            hint;            /* where the search for free slots goes 
 #define FROM_PATH 30                    /* offset in struct file_rec */
 
 word cache_unsent;
+
+byte equal(const void __far *a, const void __far *b, word n)
+{
+    const byte __far *p = a, __far *q = b;
+
+    while (n--)
+        if (*p++ != *q++)
+            return 0;
+    return 1;
+}
 
 /* ---- disk */
 byte disk_io(byte what, word sector, word count, void __far *memory)
@@ -153,7 +161,7 @@ word cache_hash(const char __far *path, word n)
 /* the number of a file or directory, NOFILE if it is not in the cache */
 int cache_lookup(const char __far *path, word n)
 {
-    word             h, i;
+    word             h;
     int              f;
     struct file_rec *r;
 
@@ -166,9 +174,7 @@ int cache_lookup(const char __far *path, word n)
         r = cache_record(f);
         if (!cache_on)
             return NOFILE;
-        for (i = 0; i < n && r->path[i] == path[i]; i++)
-            ;
-        if (i == n && !r->path[n]) {
+        if (equal(r->path, path, n) && !r->path[n]) {
             f_stamp[f] = now;
             return f;
         }
@@ -260,19 +266,18 @@ void cache_update(int f, const struct file_rec *new)
 {
     struct file_rec *r = cache_record(f);
     int              s;
-    byte             i;
+    byte             same;
 
     if (!cache_on)
         return;
-    for (i = 0; i < 16 && r->md5[i] == new->md5[i]; i++)
-        ;
+    same = equal(r->md5, new->md5, 16);
     if (r->id != new->id || r->kind != new->kind)
         forget_pages(f);
-    else if (i < 16)
+    else if (!same)
         EACH_PAGE(s, f)
             if (!DIRTY(s))
-                pg_old[s >> 3] |= BIT(s);
-    if (i == 16 && r->id == new->id && r->kind == new->kind && r->size == new->size && r->time == new->time
+                SET_OLD(s);
+    if (same && r->id == new->id && r->kind == new->kind && r->size == new->size && r->time == new->time
         && r->date == new->date && r->attr == new->attr)
         return;
     far_copy(r, new, FROM_PATH);
@@ -332,6 +337,15 @@ int cache_by_tag(dword tag)
 }
 
 /* ---- pages */
+word cache_pages(void)
+{
+    word s, n = 0;
+
+    for (s = 0; s < PAGES; s++)
+        n += pg_file[s] != 0;
+    return n;
+}
+
 /* reads this page and those after it that are in one piece on the disk and known to be right */
 word cache_read(int s, word count, byte __far *to)
 {
@@ -373,17 +387,14 @@ void cache_check(int slot, const byte *md5)
 {
     struct page_rec *r = record(slot);
     const int        f = pg_file[slot];
-    byte             i;
 
     if (!cache_on)
         return;
-    for (i = 0; i < 16 && r->md5[i] == md5[i]; i++)
-        ;
-    if (i < 16) {
+    if (!equal(r->md5, md5, 16)) {
         free_slot(slot);
         return;
     }
-    pg_old[slot >> 3] &= ~BIT(slot);
+    CLEAR_OLD(slot);
     far_copy(r->version, cache_record(f)->md5, sizeof(r->version));
     recs_new = 1;
 }
@@ -496,7 +507,7 @@ void cache_store(int f, word page, word count, const byte __far *from, const byt
             recs_new = 1;
             use_slot(s, f, page);
             pg_stamp[s] = now;
-            pg_old[s >> 3] &= ~BIT(s);
+            CLEAR_OLD(s);
             page++;
         }
         hint   = first + n == PAGES ? 0 : first + n;
@@ -554,9 +565,9 @@ static void mark(int s, int f, word page, word lo, word hi, dword serial)
     use_slot(s, f, page);
     stamp(s, S_UNSENT);
     if (lo || hi < PAGE)
-        pg_old[s >> 3] |= BIT(s);
+        SET_OLD(s);
     else
-        pg_old[s >> 3] &= ~BIT(s);
+        CLEAR_OLD(s);
 }
 
 /* whole pages; tells how many were taken */
@@ -691,7 +702,7 @@ void cache_commit(int f, const struct file_rec *new, byte keep)
     EACH_PAGE(s, f) {
         if (!DIRTY(s)) {
             if (!keep)
-                pg_old[s >> 3] |= BIT(s);
+                SET_OLD(s);
         } else if (keep) {
             p = record(s);
             if (!cache_on)
@@ -701,7 +712,7 @@ void cache_commit(int f, const struct file_rec *new, byte keep)
             p->dirty = 0;
             recs_new = 1;
             stamp(s, now);
-            pg_old[s >> 3] &= ~BIT(s);
+            CLEAR_OLD(s);
         } else
             free_slot(s);
     }

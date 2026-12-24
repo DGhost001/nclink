@@ -546,6 +546,8 @@ _ignore:
         gate g_cache_io_, cache_io_
         gate g_disk_io_, disk_io_
         gate g_cache_hash_, cache_hash_
+        gate g_cache_pages_, cache_pages_
+        gate g_equal_, equal_
 
 gate_go:
         pop word [cs:gate_to]           ; where the function's address is

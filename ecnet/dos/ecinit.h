@@ -25,6 +25,5 @@ void cache_load(dword server);              /* the server's number, from HELLO *
 word cache_foreign(dword server);           /* files that wait to be sent to another server */
 word cache_recover(void);                   /* files that were closed but not completely sent */
 extern dword cache_client, cache_boots;     /* the computer's number; 0 = none */
-word cache_pages(void);
 
 #endif

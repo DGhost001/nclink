@@ -19,22 +19,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "ectests.h"
 
 typedef unsigned char byte;
-#define TICKS (*(volatile unsigned __far *) MK_FP(0x40, 0x6C))
 
-static unsigned errors;
 static char     a[16384], b[16384];
 static char     n[80], l[80];
-
-static void check(int ok, const char *what, long detail)
-{
-    if (!ok) {
-        printf("*** WRONG: %s (%ld, error %d)\n", what, detail, _doserrno);
-        if (++errors > 20)
-            exit(1);
-    }
-}
 
 static unsigned long rnd(unsigned long below)
 {

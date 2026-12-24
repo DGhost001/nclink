@@ -12,22 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ecnet.h"
+#include "ectests.h"
 
-#define TICKS (*(volatile unsigned __far *) MK_FP(0x40, 0x6C))
-
-static unsigned errors;
 static char     a[8192];
 static char     n[80], drive[64];
 static unsigned dos_error;              /* of ecnet() */
-
-static void check(int ok, const char *what, long detail)
-{
-    if (!ok) {
-        printf("*** WRONG: %s (%ld, error %d)\n", what, detail, _doserrno);
-        errors++;
-    }
-    fflush(stdout);
-}
 
 /* one call of ECNET */
 static unsigned ecnet(unsigned char function, unsigned bx)

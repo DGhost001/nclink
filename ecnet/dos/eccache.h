@@ -81,6 +81,10 @@ int  __cdecl pg_unsent(int from);
 int  __cdecl pg_next(int from, int file);
 int  __cdecl pg_find(int from, unsigned page, int file);
 unsigned __cdecl pg_oldest(void);
+#define PG_BIT(s)    (1 << ((s) & 7))
+#define IS_OLD(s)    (pg_old[(s) >> 3] & PG_BIT(s))
+#define SET_OLD(s)   (pg_old[(s) >> 3] |= PG_BIT(s))
+#define CLEAR_OLD(s) (pg_old[(s) >> 3] &= ~PG_BIT(s))
 #pragma aux pg_page "_*"
 #pragma aux pg_stamp "_*"
 #pragma aux pg_file "_*"
@@ -108,12 +112,16 @@ extern struct cache_stat { dword hits, misses; } cache_stat;
 #define cache_io   g_cache_io
 #define disk_io    g_disk_io
 #define cache_hash g_cache_hash
+#define cache_pages g_cache_pages
+#define equal      g_equal
 #endif
 
 /* reading (4) or writing (8); 0 = done */
 byte GATE disk_io(byte what, word sector, word count, void __far *memory);
 byte GATE cache_io(byte what, word sector, word count, void __far *memory);
 word GATE cache_hash(const char __far *path, word n);
+word GATE cache_pages(void);    /* how many are in use */
+byte GATE equal(const void __far *a, const void __far *b, word n);
 
 /* All of these do nothing useful when cache_on is 0. */
 int  cache_lookup(const char __far *path, word n);

@@ -181,20 +181,16 @@ class Volume:
         return a
 
     def set_attr(s, path, a):
-        st = os.stat(path)
-        if not stat.S_ISDIR(st.st_mode):
-            os.chmod(path, st.st_mode & 0o555 if a & A_RO else st.st_mode & 0o7777 | 0o200)
-        keep = a & (A_HIDDEN | A_SYSTEM | A_ARCHIVE)
-        ro = a & A_RO and not stat.S_ISDIR(st.st_mode)
+        mode = os.stat(path).st_mode
+        folder = stat.S_ISDIR(mode)
+        if not folder:                       # attributes can only be stored while writable
+            os.chmod(path, mode & 0o7777 | 0o200)
         try:
-            if ro:                           # attributes can only be stored while writable
-                os.chmod(path, st.st_mode & 0o7777 | 0o200)
-            os.setxattr(path, ATTR_XATTR, b'%02x' % keep)
+            os.setxattr(path, ATTR_XATTR, b'%02x' % (a & (A_HIDDEN | A_SYSTEM | A_ARCHIVE)))
         except OSError:
             pass                             # a file system without them
-        finally:
-            if ro:
-                os.chmod(path, st.st_mode & 0o555)
+        if a & A_RO and not folder:
+            os.chmod(path, mode & 0o555)
 
     def entry(s, name, a, mtime, size):
         """a 32-byte DOS directory entry"""

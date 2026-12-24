@@ -12,7 +12,6 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import ecnetd
 from ecnet_link import *
-from ecnet_link import F_NAK
 from ecnet_client import Client, SocketLine, LinkLost
 from ecnet_proto import *
 

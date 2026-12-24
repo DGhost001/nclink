@@ -37,7 +37,6 @@ typedef unsigned long  dword;
 #define L_RI  8
 
 struct ask_stat {
-    word ints;
     word overruns;      /* characters the SIO lost */
     word ring_full;     /* characters the ring had no room for */
     word depth[5];      /* interrupts that found 0, 1, 2, 3, more characters */
@@ -47,6 +46,7 @@ struct ask_stat {
 extern struct ask_stat ask_stat;
 extern int             ask_flow;    /* 1 = CTS stops us (default) */
 extern volatile word   ticks;       /* 18.2 per second, only between ask_on and ask_off */
+#define TPS 18                      /* the same, rounded down */
 extern byte            fbuf[];
 extern byte            crc_hi[256], crc_lo[256], stuff[256];
 #pragma aux ask_stat "_*"
@@ -59,7 +59,6 @@ extern byte            crc_hi[256], crc_lo[256], stuff[256];
 
 void     GATE __cdecl ask_on(unsigned divisor, int loop);
 void     GATE __cdecl ask_off(void);
-void     __cdecl ask_kick(void);
 void     __cdecl ask_pump(void);    /* runs pump() now, not at the next interrupt */
 int      GATE __cdecl ask_lines(void);
 int      GATE __cdecl ask_find_askorg(void);

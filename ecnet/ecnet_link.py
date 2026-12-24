@@ -104,10 +104,6 @@ class Link:
     def idle(s):
         return not (s.queue or s.unacked or s.need_ack)
 
-    def due(s):
-        """time at which poll() must be called even without input, or None"""
-        return s.timer
-
     def poll(s, now):
         out = bytearray()
         if s.send_synack:

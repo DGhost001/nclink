@@ -39,17 +39,21 @@ static word seek(word handle, word sector)
     return r.cf;
 }
 
+/* gets a sector of the FAT into buffer2; 1 = cannot be read */
+static byte fat_sector(word n)
+{
+    if (fat_at == n + 1)
+        return 0;
+    fat_at = 0;
+    if (disk_io(4, fat_first + n, 1, buffer2))
+        return 1;
+    fat_at = n + 1;
+    return 0;
+}
+
 static int fat_byte(word at)
 {
-    const word sector = at >> 9;
-
-    if (fat_at != sector + 1) {
-        fat_at = 0;
-        if (disk_io(4, fat_first + sector, 1, buffer2))
-            return -1;
-        fat_at = sector + 1;
-    }
-    return buffer2[at & (PAGE - 1)];
+    return fat_sector(at >> 9) ? -1 : buffer2[at & (PAGE - 1)];
 }
 
 /* the cluster after this one; 1 = cannot be read, FFF8 and up = none */
@@ -58,16 +62,8 @@ static word next_cluster(word c)
     int  low, high;
     word n, at;
 
-    if (fat16) {
-        /* up to 128 KB of FAT: the byte offset does not fit into a word */
-        if (fat_at != (c >> 8) + 1) {
-            fat_at = 0;
-            if (disk_io(4, fat_first + (c >> 8), 1, buffer2))
-                return 1;
-            fat_at = (c >> 8) + 1;
-        }
-        return ((word *) buffer2)[c & 255];
-    }
+    if (fat16)      /* up to 128 KB of FAT: the byte offset does not fit into a word */
+        return fat_sector(c >> 8) ? 1 : ((word *) buffer2)[c & 255];
     at   = c + (c >> 1);
     low  = fat_byte(at);
     high = fat_byte(at + 1);
@@ -76,14 +72,6 @@ static word next_cluster(word c)
     n = (word) high << 8 | low;
     n = c & 1 ? n >> 4 : n & 0xFFF;
     return n >= 0xFF8 ? n | 0xF000 : n;
-}
-
-static byte same(const byte *a, const byte *b, word n)
-{
-    while (n--)
-        if (*a++ != *b++)
-            return 0;
-    return 1;
 }
 
 /* finds the sectors of the open file */
@@ -149,7 +137,7 @@ static const char *map(word handle)
         for (left = 0; left < 2; left++) {
             sector = left ? n - 1 : 0;
             if (seek(handle, at + sector) || dos_call(0x3F00, handle, PAGE, buffer) != PAGE || r.cf
-                || disk_io(4, cache_disk.extent[i].sector + sector, 1, buffer2) || !same(buffer, buffer2, PAGE))
+                || disk_io(4, cache_disk.extent[i].sector + sector, 1, buffer2) || !equal(buffer, buffer2, PAGE))
                 return "The sectors on the disk are not where they should be.";
         }
         at += n;
@@ -238,7 +226,7 @@ const char *cache_open(const char *name)
     } else {
         seek(handle, 0);
         i = dos_call(0x3F00, handle, PAGE, buffer);
-        if (i != PAGE || !same((byte *) h->magic, (const byte *) magic, 8)) {
+        if (i != PAGE || !equal(h->magic, magic, 8)) {
             dos_call(0x3E00, handle, 0, 0);
             return "This is not a cache of ECNET.";
         }
@@ -281,7 +269,7 @@ const char *cache_delete(const char *name, int force)
     if (r.cf)
         return "There is no such file.";
     n = dos_call(0x3F00, handle, PAGE, buffer);
-    if (n != PAGE || !same((byte *) h->magic, (const byte *) magic, 8)) {
+    if (n != PAGE || !equal(h->magic, magic, 8)) {
         dos_call(0x3E00, handle, 0, 0);
         return "This is not a cache of ECNET.";
     }
@@ -445,17 +433,8 @@ void cache_load(dword server)
                 now = p->stamp;
             if (p->stamp > f_stamp[p->file])
                 f_stamp[p->file] = p->stamp;
-            if (!same(p->version, version[p->file], 6))
-                pg_old[(i + k) >> 3] |= 1 << (k & 7);
+            if (!equal(p->version, version[p->file], 6))
+                SET_OLD(i + k);
         }
     }
-}
-
-word cache_pages(void)
-{
-    word i, n = 0;
-
-    for (i = 0; i < PAGES; i++)
-        n += pg_file[i] != 0;
-    return n;
 }
