@@ -112,6 +112,25 @@ def conflict(m):
     m.file('OLD.DAT', OLD + b'changed on the host'); m.file('OLD.C01', big(20)); m.memory(out)
 
 
+def no_copy(m, *options):
+    """as conflict, but the server has no copy of the old contents: an error, and nothing is made up"""
+    out = m.run([LOAD, r'ecwtest /E n:\old.dat >>ectest.log', 'ecnet >>ectest.log', *RELOAD[1:]], '--no-snapshots', *options)
+    m.says(out, 'edited, result 6', 'Files that could not be saved:', 'OLD.DAT', 'is unloaded'); m.memory(out)
+    m.file('OLD.C01', None)
+
+
+def no_copy_changed(m):
+    """the file is changed on the host while it is edited"""
+    no_copy(m, '--change-at', ': WRITE :3:OLD.DAT')
+    m.file('OLD.DAT', OLD + b'changed on the host')
+
+
+def no_copy_deleted(m):
+    """the file is deleted on the host while it is edited"""
+    no_copy(m, '--delete-at', ': WRITE :3:OLD.DAT')
+    m.file('OLD.DAT', None)
+
+
 def full(m):
     """the server's disk is full"""
     out = m.run([LOAD, r'ecwtest /F n:\new.dat 30 >>ectest.log', r'ecwtest /E n:\old.dat >>ectest.log', 'ecnet >>ectest.log',
@@ -204,7 +223,7 @@ def commands(m):
     m.file('NEW.DAT', OLD); m.memory(out)
 
 
-TESTS = [power_new, power_open, power_edit, power_conflict, power_done, conflict, full, dead, two, turns, api, api_no_cache, commands]
+TESTS = [power_new, power_open, power_edit, power_conflict, power_done, conflict, no_copy_changed, no_copy_deleted, full, dead, two, turns, api, api_no_cache, commands]
 failed = []
 
 

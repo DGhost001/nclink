@@ -37,6 +37,8 @@ ap.add_argument('--server', type=int, default=0, metavar='PORT', help='use this 
 ap.add_argument('--full', type=int, default=0, metavar='BYTES', help='no file of the server gets longer')
 ap.add_argument('--kill-at', metavar='TEXT:N', help="pull the plug when TEXT is N times in the server's log")
 ap.add_argument('--change-at', metavar='TEXT:N:FILE', help='append to a served file at that moment')
+ap.add_argument('--delete-at', metavar='TEXT:N:FILE', help='delete a served file at that moment')
+ap.add_argument('--no-snapshots', action='store_true', help='the server keeps no copy of the old contents of a file')
 ap.add_argument('--limit', type=float, default=100, help='seconds until it is stopped')
 ap.add_argument('--batch', help='run this batch file instead; ADDRESS is replaced')
 ap.add_argument('--exe', default=HERE + '/ECNET.EXE', help='another ECNET.EXE')
@@ -290,7 +292,11 @@ asked = []
 
 
 def serve(port):
-    return subprocess.Popen([sys.executable, HERE + '/../ecnetd.py', '--listen', f'127.0.0.1:{port}', '-v', work + '/served']
+    program = [HERE + '/../ecnetd.py']
+    if a.no_snapshots:
+        program = ['-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); import ecnetd; ecnetd.SNAPSHOT_MAX = 0; ecnetd.main()',
+                   HERE + '/..']
+    return subprocess.Popen([sys.executable, *program, '--listen', f'127.0.0.1:{port}', '-v', work + '/served']
                             + (['--password', 'secret'] if a.part == 4 else []),
                             preexec_fn=(lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (a.full, a.full))) if a.full else None,
                             stdout=open(work + '/server.log', 'a'), stderr=subprocess.STDOUT)
@@ -302,9 +308,12 @@ def logged(what):
 
 
 def change_at():
-    what, name = a.change_at.rsplit(':', 1)
+    what, name = (a.change_at or a.delete_at).rsplit(':', 1)
     while not logged(what):
         time.sleep(0.01)
+    if a.delete_at:
+        os.unlink(f'{work}/served/{name}')
+        return
     with open(f'{work}/served/{name}', 'ab') as f:
         f.write(b'changed on the host')
 
@@ -437,7 +446,7 @@ try:
         port = bad_line(int(port))
     if a.restart:
         threading.Thread(target=restarts, args=(int(log.split('127.0.0.1:')[1].split()[0].strip('.,')),), daemon=True).start()
-    if a.change_at:
+    if a.change_at or a.delete_at:
         threading.Thread(target=change_at, daemon=True).start()
     if a.part == 4:
         threading.Thread(target=grow, daemon=True).start()

@@ -35,7 +35,9 @@ use it in your own network only.
   `user.ecnet.attr`, read-only is the host's write permission.
 - Programs on the host do not know about DOS locks. If a file is changed on the host
   while a DOS program has it open and writes to it, both versions are kept: the
-  DOS one as `NAME.C01`. A program that reads a file, closes it and writes it anew later
+  DOS one as `NAME.C01`. That needs the old contents. If the server has no copy of them (files over
+  64 MB, or a change on the host just before the first write), the DOS program gets an error
+  instead and its changes are lost. A program that reads a file, closes it and writes it anew later
   overwrites changes made in between, as on any network drive.
 - Saving replaces the file, so hard links to it keep the old contents.
 

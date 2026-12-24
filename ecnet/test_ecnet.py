@@ -6,6 +6,7 @@
 Most of them run on a simulated serial line with its own clock, so they are
 fast, repeatable and can lose and damage bytes."""
 import hashlib, os, random, shutil, struct, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
@@ -519,6 +520,87 @@ class HostChangeTest(Base):
         c.close(h)
         s.assertEqual(s.host('F'), b'01xx456789')
 
+    def test_snapshot_that_failed_is_not_used(s):
+        s.host('F', b'one' * 1000)
+        c = s.client()
+        h = c.open('F', 2).handle
+
+        def full(src, dst):
+            dst.write(src.read(1000))
+            raise OSError(28, 'full')
+        with mock.patch('ecnetd.shutil.copyfileobj', full):
+            s.error(E_FULL, c.write, h, 0, b'PC')
+        s.assertEqual(os.listdir(s.world.server.tmp.name), [])
+        c.write(h, 0, b'PC')
+        s.host('F', b'HOST')
+        s.assertEqual(s.error(E_CONFLICT, c.close, h), b'F.C01')
+        s.assertEqual(s.host('F.C01'), b'PCe' + b'one' * 999)
+
+    def without_snapshot(s, change, code):
+        """the old contents are needed and gone: an error, and nothing is made up"""
+        with mock.patch('ecnetd.SNAPSHOT_MAX', 5):
+            s.host('F', b'0123456789')
+            c = s.client()
+            h = c.open('F', 2).handle
+            c.write(h, 5, b'PC')
+            change()
+            before = {n: s.host(n) for n in os.listdir(s.root)}
+            s.error(code, c.commit, h)
+            s.error(code, c.close, h)
+            c.close(h, abort=True)
+            s.assertEqual({n: s.host(n) for n in os.listdir(s.root)}, before)
+            s.assertFalse(s.leftovers())
+
+    def test_deleted_without_snapshot(s):
+        s.without_snapshot(lambda: os.unlink(s.root + '/F'), E_NOFILE)
+
+    def test_changed_without_snapshot(s):
+        s.without_snapshot(lambda: s.host('F', b'something else'), E_GENERAL)
+
+    def test_changed_before_the_first_write(s):
+        """the client writes before it has heard of the change"""
+        for change, code in ((lambda: s.host('F', b'something else'), E_GENERAL),
+                             (lambda: os.unlink(s.root + '/F'), E_NOFILE)):
+            s.host('F', b'0123456789')
+            c = s.client()
+            h = c.open('F', 2).handle
+            change()
+            c.write(h, 5, b'PC')
+            s.error(code, c.close, h)
+            c.close(h, abort=True)
+            s.assertFalse(os.path.exists(s.root + '/F.C01'))
+
+    def test_without_snapshot_but_not_needed(s):
+        """nothing of the old contents is left: all is as usual"""
+        with mock.patch('ecnetd.SNAPSHOT_MAX', 5):
+            for old, cut in ((b'0123456789', True), (b'', False)):
+                s.host('F', old)
+                c = s.client()
+                h = c.open('F', 2).handle
+                if cut:
+                    c.trunc(h, 0)
+                c.write(h, 0, b'new')
+                os.unlink(s.root + '/F')
+                c.close(h)
+                s.assertEqual(s.host('F'), b'new')
+            c = s.client()
+            s.host('F', b'0123456789')
+            h = c.open('F', 1, REPLACE).handle
+            c.write(h, 0, b'new'); s.host('F', b'HOST')
+            s.assertEqual(s.error(E_CONFLICT, c.close, h), b'F.C01')
+            s.assertEqual(s.host('F.C01'), b'new')
+
+    def test_closed_handle_leaves_nothing_pending(s):
+        s.host('F', b'one')
+        a, b = s.client(1), s.client(2)
+        h, k = a.open('F').handle, b.open('F').handle
+        ses, other = s.world.server.sessions.values()
+        node = ses.handles[h].node
+        s.host('F', b'two!')
+        s.world.server.refresh(node)
+        s.world.server.drop(ses, h)
+        s.assertEqual((ses.pending, list(other.pending)), ({}, [node.id]))
+
     def test_known_base(s):
         """what the driver does with unsent pages after a power failure"""
         s.host('F', b'one')
@@ -652,6 +734,29 @@ class TcpTest(unittest.TestCase):
                                    capture_output=True, text=True, timeout=10)
                 s.assertIn('X.BIN            100001', r.stdout)
                 a.line.hangup(); b.line.hangup()
+            finally:
+                p.terminate(); p.wait(); p.stdout.close()
+            s.assertEqual(p.returncode, 0)
+
+    def test_name_that_is_not_utf8(s):
+        """the log must not stop the server"""
+        with tempfile.TemporaryDirectory() as root:
+            name = os.fsencode(root) + b'/M\xfcller.txt'
+            with open(name, 'wb') as f:
+                f.write(b'one')
+            p = subprocess.Popen([sys.executable, '-B', HERE + '/ecnetd.py', '-v', '--listen', '127.0.0.1:0', root],
+                                 stdout=subprocess.PIPE, env={**os.environ, 'PYTHONIOENCODING': 'utf-8:strict'})
+            try:
+                c = Client(SocketLine(('127.0.0.1', int(p.stdout.readline().rsplit(b':', 1)[1]))))
+                o = c.open('MLLER~1.TXT')
+                with open(name, 'ab') as f:
+                    f.write(b'!')
+                end = time.time() + 5
+                while not c.changed and time.time() < end:
+                    c.step()
+                s.assertEqual(c.changed, [o.id])
+                s.assertEqual(c.read(o.handle, 0), b'one!')
+                c.line.hangup()
             finally:
                 p.terminate(); p.wait(); p.stdout.close()
             s.assertEqual(p.returncode, 0)

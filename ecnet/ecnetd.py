@@ -247,6 +247,7 @@ class Handle:
         s.limit = None                       # contents of the host file count up to here
         s.newsize, s.dirty_end = None, 0
         s.modified, s.snapshot = False, None
+        s.lost = False                       # the old contents could not be kept, see Server.snapshot
         s.base_ext = s.node.ext
 
     def size(s, base):
@@ -420,21 +421,27 @@ class Server:
                 os.unlink(node.path)             # it never got any contents
             except OSError:
                 pass
+        if not any(o.session is ses for o in node.handles):
+            ses.pending.pop(node.id, None)
         if not node.handles:
             s.nodes.pop(node.path, None)
-            if not any(h is not None and getattr(h, 'node', None) is node for h in ses.handles.values()):
-                ses.pending.pop(node.id, None)
 
     def snapshot(s, h):
         """what the client's changes are based on, in case the host changes the file too"""
         node = h.node
-        if h.snapshot or h.modified or h.limit == 0 or not 0 < node.size <= SNAPSHOT_MAX:
+        if h.snapshot or h.modified or h.limit == 0:
             return
-        if h.base_ext != node.ext:
+        h.lost = h.base_ext != node.ext or node.size > SNAPSHOT_MAX
+        if h.lost or not node.size:
             return
-        fd, h.snapshot = tempfile.mkstemp(dir=s.tmp.name)
-        with open(node.path, 'rb') as src, open(fd, 'wb') as dst:
-            shutil.copyfileobj(src, dst)
+        fd, tmp = tempfile.mkstemp(dir=s.tmp.name)
+        try:
+            with open(fd, 'wb') as dst, open(node.path, 'rb') as src:
+                shutil.copyfileobj(src, dst)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+        h.snapshot = tmp                         # only now: it is complete
 
     def commit(s, h, mtime=None, client_base=None):
         """Put the handle's changes into the host file in one step.  Returns
@@ -451,6 +458,9 @@ class Server:
         conflict = exists and h.base_ext != node.ext
         if client_base is not None and exists and s.digest(node)[0] != client_base:
             conflict = True
+        lost = h.lost and h.limit != 0           # without the old contents there is no version of the client
+        if lost and not exists:
+            raise DosError(E_NOFILE)
         base = node.path
         if (conflict or not exists) and (h.snapshot or not exists):
             base = h.snapshot
@@ -473,6 +483,8 @@ class Server:
                 os.chmod(tmp, 0o644)
             if mtime is not None:
                 os.utime(tmp, (mtime, mtime))
+            if conflict and lost:
+                raise DosError(E_GENERAL)
             if conflict:
                 name = s.keep_both(node.path, tmp)
                 if h.snapshot:
@@ -1051,6 +1063,8 @@ def main():
         port = int(port or PORT)
     except ValueError:
         sys.exit('bad port, label or password')
+
+    sys.stdout.reconfigure(errors='backslashreplace')    # names on the host need not be valid UTF-8
 
     def log(m):
         print(time.strftime('%H:%M:%S'), m, flush=True)
