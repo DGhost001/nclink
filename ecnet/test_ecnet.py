@@ -147,6 +147,7 @@ class LinkTest(unittest.TestCase):
             f = Frame(0x22, 0x2B, 0xC0, 0xDB, 0, bytes(range(i, i + 128)))
             wire = encode(f)
             s.assertNotIn(b'+', wire)
+            s.assertNotIn(0xFF, wire)
             s.assertNotIn(0xC0, wire[1:-1])
             s.assertEqual(FrameReader().feed(b'\r\nCONNECT 19200\r\n' + wire), [f])
 

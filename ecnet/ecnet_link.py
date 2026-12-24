@@ -8,8 +8,8 @@ the simulated line in the tests all use the same code.
 """
 from collections import deque, namedtuple
 
-FEND, ESC, PLUS = 0xC0, 0xDB, 0x2B
-STUFF = {FEND: 0xDC, ESC: 0xDD, PLUS: 0xDE}
+FEND, ESC, PLUS, IAC = 0xC0, 0xDB, 0x2B, 0xFF
+STUFF = {FEND: 0xDC, ESC: 0xDD, PLUS: 0xDE, IAC: 0xDF}
 UNSTUFF = {v: k for k, v in STUFF.items()}
 MAXDATA = 132                    # 4 frames carry a 512-byte page and its header
 WINDOW = 4                       # frames sent but not acknowledged

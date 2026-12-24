@@ -20,8 +20,9 @@ The layout and CRC are those of xfer3; its four position bytes have a new meanin
 | 6+length | CRC | CRC-16/CCITT-FALSE (polynomial 1021h, start FFFFh) of all bytes before it |
 
 A frame is sent between two `C0` bytes. Inside, `C0` is sent as `DB DC`, `DB`
-as `DB DD`, and `+` (2Bh) as `DB DE`, so that data can never contain the
-modem's `+++`. Anything before the first `C0`, such as `CONNECT 19200`, is ignored.
+as `DB DD`, `+` (2Bh) as `DB DE` and `FF` as `DB DF`. So data can never contain the
+modem's `+++`, and a modem in telnet mode, which `ATDT` turns on in a Zimodem,
+finds no `FF` to change. Anything before the first `C0`, such as `CONNECT 19200`, is ignored.
 
 ## 2. Link
 
