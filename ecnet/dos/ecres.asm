@@ -31,8 +31,8 @@ ISTACK  equ 1024
         global _dos, _multiplex, _ignore
         extern _redir, start_here_
 
-        global _res_small, _pg_page, _pg_stamp, _pg_file, _pg_old, _f_tag, _f_hash, _f_stamp, _f_open
-        global _pg_find, _pg_oldest, _pg_unsent, _call_driver
+        global _res_small, _pg_page, _pg_stamp, _pg_file, _pg_old, _f_tag, _f_hash, _f_stamp, _f_open, _f_top
+        global _pg_find, _pg_next, _pg_oldest, _pg_unsent, _call_driver
         global _int08, _int13, _int28, _old08, _old13, _old28, _indos, _work_left, _retrying
         extern _background
         segment T_BSS
@@ -45,6 +45,8 @@ _f_tag    resd FILES+1          ; start of the MD5
 _f_hash   resw FILES+1          ; of the name, 0 = free
 _f_stamp  resw FILES+1
 _f_open   resb FILES+1
+          alignb 2
+_f_top    resw FILES+1          ; no page of the file from this one on is in the cache
 
         segment I_CONST
 _res_end:
@@ -292,14 +294,18 @@ _pg_find:
         push ds
         pop es
         cld
+        mov ax,[bp+6]
+        mov dx,[bp+8]
+        mov bx,dx
+        shl bx,1
+        cmp ax,[_f_top+bx]
+        jae .no                 ; most pages of a new file: no search
         mov di,[bp+4]
         mov cx,PAGES
         sub cx,di
         jbe .no
         shl di,1
         add di,_pg_page
-        mov ax,[bp+6]
-        mov dl,[bp+8]
 .next:  repne scasw
         jne .no
         mov bx,di
@@ -314,6 +320,32 @@ _pg_find:
         pop es
         pop di
         pop bx
+        pop bp
+        ret
+
+; int pg_next(int from, int file);  the next slot of this file, or -1
+_pg_next:
+        push bp
+        mov bp,sp
+        push di
+        push es
+        push ds
+        pop es
+        cld
+        mov di,[bp+4]
+        mov cx,PAGES
+        sub cx,di
+        jbe .no
+        add di,_pg_file
+        mov al,[bp+6]
+        repne scasb
+        jne .no
+        lea ax,[di-1]
+        sub ax,_pg_file
+        jmp short .end
+.no:    mov ax,-1
+.end:   pop es
+        pop di
         pop bp
         ret
 

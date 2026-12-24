@@ -70,7 +70,7 @@ struct cache_head {
 #define CACHE_VERSION 2
 
 /* tables in memory, ecres.asm */
-extern word  pg_page[], pg_stamp[], f_hash[], f_stamp[];
+extern word  pg_page[], pg_stamp[], f_hash[], f_stamp[], f_top[];
 extern byte  pg_file[], pg_old[], f_open[], res_small[], res_end[];
 extern dword f_tag[];
 /* pg_stamp of pages that were written here.  They are always right. */
@@ -78,6 +78,7 @@ extern dword f_tag[];
 #define S_SENT   0xFFFE         /* the server has it, but not yet in the file */
 #define S_MAX    0xFF00
 int  __cdecl pg_unsent(int from);
+int  __cdecl pg_next(int from, int file);
 int  __cdecl pg_find(int from, unsigned page, int file);
 unsigned __cdecl pg_oldest(void);
 #pragma aux pg_page "_*"
@@ -88,6 +89,7 @@ unsigned __cdecl pg_oldest(void);
 #pragma aux f_stamp "_*"
 #pragma aux f_open "_*"
 #pragma aux f_tag "_*"
+#pragma aux f_top "_*"
 #pragma aux res_small "_*"
 #pragma aux res_end "_*"
 
@@ -119,9 +121,9 @@ struct file_rec *cache_record(int f);
 int  cache_opened(const char __far *path, word n, const struct file_rec *new);
 void cache_update(int f, const struct file_rec *new);
 int  cache_by_tag(dword tag);
-word cache_read(int f, word page, word count, byte __far *to);
-int  cache_unsure(int f, word page);
+int  cache_find(int f, word page);  /* the slot of this page, or -1 */
 byte cache_doubt(int slot);     /* nobody knows whether it is still right */
+word cache_read(int slot, word count, byte __far *to);
 void cache_check(int slot, const byte *md5);
 void cache_store(int f, word page, word count, const byte __far *from, const byte *md5);
 void cache_flush(void);

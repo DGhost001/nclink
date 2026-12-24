@@ -374,6 +374,14 @@ word cache_recover(void)
     return 1;
 }
 
+static void use_slot(word s, const struct page_rec *p)
+{
+    pg_file[s] = p->file;
+    pg_page[s] = p->page;
+    if (f_top[p->file] <= p->page)
+        f_top[p->file] = p->page + 1;
+}
+
 /* fills the tables in memory */
 void cache_load(dword server)
 {
@@ -426,14 +434,12 @@ void cache_load(dword server)
                 if (!waiting[p->file] || c->serial != waiting[p->file])
                     continue;               /* its file was never closed */
                 found[p->file]++;
-                pg_file[i + k]  = p->file;
-                pg_page[i + k]  = p->page;
+                use_slot(i + k, p);
                 pg_stamp[i + k] = S_UNSENT;
                 cache_unsent++;
                 continue;
             }
-            pg_file[i + k]  = p->file;
-            pg_page[i + k]  = p->page;
+            use_slot(i + k, p);
             pg_stamp[i + k] = p->stamp;
             if (p->stamp > now)
                 now = p->stamp;

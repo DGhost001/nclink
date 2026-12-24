@@ -301,19 +301,18 @@ static const byte *sums_get(const struct source *from, word page, word count)
 }
 
 /* Asks for the MD5 if it is not known whether this page in the cache is still right.
-   Afterwards it is right or not in the cache.  0 or DEAD. */
-static word settle(const struct source *from, word page)
+   Afterwards *slot has it and is right, or is -1.  0 or DEAD. */
+static word settle(const struct source *from, word page, int *slot)
 {
     const byte *md5;
-    int         slot;
 
-    while ((slot = cache_unsure(from->f, page)) >= 0) {
-        if (!cache_doubt(slot))
-            return 0;
+    while ((*slot = cache_find(from->f, page)) >= 0 && cache_doubt(*slot)) {
         md5 = sums_get(from, page, 1);
-        if (!md5)
+        if (!md5) {
+            *slot = -1;
             return link_state == LINK_UP ? 0 : DEAD;
-        cache_check(slot, md5);
+        }
+        cache_check(*slot, md5);
     }
     return 0;
 }
@@ -350,6 +349,7 @@ static word get_page(struct page *p, const struct source *from, dword number)
 {
     const word before = changes;
     word       e;
+    int        slot;
 
     if (p->key == from->key && p->number == number)
         return 0;
@@ -358,9 +358,9 @@ static word get_page(struct page *p, const struct source *from, dword number)
     if (from->f && number * PAGE >= from->size)
         p->len = 0;
     else {
-        if (from->f && settle(from, (word) number))
+        if (settle(from, (word) number, &slot))
             return DEAD;
-        if (cache_read(from->f, (word) number, 1, p->data))
+        if (slot >= 0 && cache_read(slot, 1, p->data))
             p->len = from->size - number * PAGE < PAGE ? (word) (from->size - number * PAGE) : PAGE;
         else if ((e = fetch(from, number, p->data, 1, &p->len)) != 0)
             return e;
@@ -375,18 +375,19 @@ static word get_pages(const struct source *from, dword number, byte __far *to, w
 {
     const word page = (word) number;
     word       n;
+    int        slot;
 
     if (from->f) {
-        if (settle(from, page))
+        if (settle(from, page, &slot))
             return DEAD;
-        if ((n = cache_read(from->f, page, count, to)) != 0) {
+        if (slot >= 0 && (n = cache_read(slot, count, to)) != 0) {
             *got = n * PAGE;
             return 0;
         }
         n = 32 - (page & 31);
         if (count > n)
             count = n;
-        for (n = 1; n < count && cache_unsure(from->f, page + n) < 0; n++)
+        for (n = 1; n < count && cache_find(from->f, page + n) < 0; n++)
             ;
         count = n;
     }
@@ -1492,8 +1493,8 @@ int __cdecl redir(void)
         else if (e != DEAD || link_state != LINK_UP)
             break;
     }
-    if (function != 0x08)
-        cache_flush();                          /* while reading, only when needed */
+    if (function != 0x08 && function != 0x09)
+        cache_flush();                          /* while reading and writing, only when needed */
     if (e == DEAD) {
         regs.param = drive;                     /* for INT 24h */
         return 2;
