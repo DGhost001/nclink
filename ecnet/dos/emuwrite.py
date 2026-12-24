@@ -131,6 +131,20 @@ def no_copy_deleted(m):
     m.file('OLD.DAT', None)
 
 
+def many_locks(m):
+    """the server is started anew while 256 places are locked: others may have changed them"""
+    out = m.run([LOAD, r'ecwtest /K n:\old.dat >>ectest.log', 'ecnet >>ectest.log', *RELOAD[1:]], '--restart', '1')
+    m.says(out, 'locked, result 6', 'could not be saved: 1', 'is unloaded'); m.memory(out)
+    m.file('OLD.DAT', OLD)
+
+
+def too_long(m):
+    """arguments that do not fit are refused, not cut"""
+    out = m.run([f'ecnet n: ADDRESS /P{"x" * 32} >>ectest.log', f'ecnet n: ADDRESS /Cc:\\{"x" * 70} >>ectest.log',
+                 'ecnet >>ectest.log', 'ecdtest /M >>ectest.log'])
+    m.says(out, 'at most 31 characters', 'An argument is too long', 'is not loaded'); m.memory(out)
+
+
 def full(m):
     """the server's disk is full"""
     out = m.run([LOAD, r'ecwtest /F n:\new.dat 30 >>ectest.log', r'ecwtest /E n:\old.dat >>ectest.log', 'ecnet >>ectest.log',
@@ -223,7 +237,7 @@ def commands(m):
     m.file('NEW.DAT', OLD); m.memory(out)
 
 
-TESTS = [power_new, power_open, power_edit, power_conflict, power_done, conflict, no_copy_changed, no_copy_deleted, full, dead, two, turns, api, api_no_cache, commands]
+TESTS = [power_new, power_open, power_edit, power_conflict, power_done, conflict, no_copy_changed, no_copy_deleted, many_locks, too_long, full, dead, two, turns, api, api_no_cache, commands]
 failed = []
 
 

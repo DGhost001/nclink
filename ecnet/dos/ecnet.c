@@ -471,6 +471,10 @@ int start_here(void)
         for (k = 0; n && *tail != ' ' && *tail != '\t'; n--, tail++)
             if (k < sizeof(word_) - 1)
                 word_[k++] = *tail;
+            else {
+                put("An argument is too long.\r\n");
+                return 2;
+            }
         word_[k] = 0;
         if (!k)
             break;
@@ -488,6 +492,10 @@ int start_here(void)
             case 'P':
                 for (i = 0; i < sizeof(link_password) - 1 && (link_password[i] = word_[i + 2]) != 0; i++)
                     ;
+                if (word_[i + 2] && i == sizeof(link_password) - 1) {
+                    put("The password can have at most 31 characters.\r\n");
+                    return 2;
+                }
                 break;
             case 'C':
                 for (i = 0; i < sizeof(cache_name) - 1 && (cache_name[i] = upper(word_[i + 2])) != 0; i++)

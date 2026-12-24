@@ -8,7 +8,8 @@
  *   /L FILE n    counts up n times in a file that other computers count up, too
  *   /B FILE n    writes n KB, with the times; /T FILE: writes, then hangs with the file open
  *   /E FILE      changes three places in it
- *   /F FILE n    writes a file of n KB with contents that the host can check */
+ *   /F FILE n    writes a file of n KB with contents that the host can check
+ *   /K FILE      locks 256 places in it, writes, and waits while the server is started anew */
 #include <direct.h>
 #include <dos.h>
 #include <fcntl.h>
@@ -370,6 +371,17 @@ int main(int argc, const char **argv)
             check(_dos_write(f, "at the end", 10, &x) == 0, "write", -1);
             x = _dos_close(f);
             printf("edited, result %u\n", x);
+            return x;
+        }
+        if (argc > 2 && argv[1][1] == 'K') {
+            check(_dos_open(argv[2], O_RDWR | SH_DENYNO, &f) == 0, "open", 0);
+            for (i = 0; i < 256; i++)
+                check(lock(f, i * 2, 1) == 0, "lock", i);
+            check(_dos_write(f, a, 512, &x) == 0, "write", 0);
+            for (t = TICKS; TICKS - t < 400;)
+                ;
+            x = _dos_close(f);
+            printf("locked, result %u\n", x);
             return x;
         }
         if (argc > 2 && argv[1][1] == 'T') {

@@ -26,8 +26,8 @@ Python 3 on Linux, no other packages.
 ./test_ecnet.py -v
 ```
 
-The port is 1834. The password and all data go over the network unencrypted, so
-use it in your own network only.
+The port is 1834. The password can have up to 31 characters. It and all data go over the
+network unencrypted, so use it in your own network only.
 
 - Long names appear as `LONGNA~1.TXT`. Files starting with a dot and links that lead
   out of the folder are not served.

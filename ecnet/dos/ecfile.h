@@ -31,8 +31,8 @@ struct ofile {
     word  flags;
     byte  error;                /* of a WRITE that was sent long ago */
     byte  flying;               /* WRITEs without an answer */
-    byte  locks;
     byte  refused;              /* error of the last COMMIT */
+    word  locks;
     word  handle;               /* the server's */
     dword id;                   /* its number of the file */
     dword size;                 /* as we see it */

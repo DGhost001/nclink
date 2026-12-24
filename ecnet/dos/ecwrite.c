@@ -151,10 +151,20 @@ void begin(struct ofile *e)
     e->serial = ++serial;
 }
 
+/* for ECNET without parameters.  The index must be a word: with a byte the compiler (Open Watcom,
+   -os) stores the 0 at a wrong address, because it does not clear BH. */
+static void keep_name(const char *name, word n)
+{
+    word i;
+
+    for (i = 0; i < sizeof(sent.name) - 1 && i < n && name[i]; i++)
+        sent.name[i] = name[i];
+    sent.name[i] = 0;
+}
+
 void release(struct ofile *e, word error)
 {
     const char *p, *name;
-    byte        i;
 
     if (error && error != E_CONFLICT) {
         sent.failed++;
@@ -163,9 +173,7 @@ void release(struct ofile *e, word error)
             for (p = name = cache_record(e->f)->path; *p; p++)
                 if (*p == '\\')
                     name = p + 1;
-            for (i = 0; i < 12 && name[i]; i++)
-                sent.name[i] = name[i];
-            sent.name[i] = 0;
+            keep_name(name, sizeof(sent.name));
         }
     }
     if (e->f && f_open[e->f])
@@ -360,13 +368,10 @@ void committed(struct ofile *e, const byte *answer, byte conflict)
 {
     static struct file_rec new;
     struct ofile *o;
-    byte          i;
 
     if (conflict) {
         sent.conflicts++;
-        for (i = 0; i < 12 && i + 1 < conflict; i++)
-            sent.name[i] = answer[i + 1];
-        sent.name[i] = 0;
+        keep_name((const char *) answer + 1, conflict - 1);
     }
 
     if (e->f) {

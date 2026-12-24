@@ -1134,6 +1134,8 @@ def main():
     except ValueError:
         sys.exit('bad port, label or password')
 
+    if len(a.password) > 31:
+        sys.exit('ECNET takes at most 31 characters of a password')
     sys.stdout.reconfigure(errors='backslashreplace')    # names on the host need not be valid UTF-8
 
     def log(m):

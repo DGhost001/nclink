@@ -119,10 +119,9 @@ _int2f: cmp ah,11h
         mov sp,rstktop
         sti
         call _redir             ; 0 not for us, 1 done, 2 the line is dead
-        cli
+        cli                     ; until we return: a call from an interrupt uses the same variables
         mov ss,[dos_ss]
         mov sp,[dos_sp]
-        sti
         mov bp,sp
         add bp,16
         mov byte [rbusy],0
@@ -164,6 +163,7 @@ _int2f: cmp ah,11h
         mov si,header
         mov bp,cs
         int 2Fh                 ; does not return after Abort
+        cli
         pop bx
         mov bp,sp
         add bp,16
@@ -176,7 +176,8 @@ _int2f: cmp ah,11h
         mov al,1
         jmp .flag
 
-.back:  pop word [cs:ret_ip]
+.back:  cli                     ; ret_ip is used by all calls; the flags come back with iret
+        pop word [cs:ret_ip]
         pop ax
         pop bx
         pop cx

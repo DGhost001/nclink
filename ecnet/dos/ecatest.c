@@ -107,6 +107,8 @@ static unsigned until(unsigned handle, unsigned wanted)
     return r;
 }
 
+static void stepped(unsigned char function, unsigned bx, unsigned char result);
+
 static void one(void)
 {
     struct ecnet_info __far *i = info();
@@ -181,6 +183,13 @@ static void one(void)
     check(get(f, 2999) == 'x', "an unsent page stays", 0);
     printf("discard done\n");
 
+    /* a call in a call */
+    check(ecnet(EC_WAIT, f) == EC_CLEAN, "sent", 0);
+    stepped(EC_STATE, f, EC_CLEAN);
+    stepped(0x7F, 0x4321, 0x7F);                /* not known: goes on to other programs */
+    put(f, 0, 'x', 1);
+    printf("a call in a call done\n");
+
     /* hanging up */
     check(ecnet(EC_HANGUP, 0) == EC_NOT_OPEN, "hang up with an open file", 0);
     check(ecnet(EC_HANGUP, 1) == 0, "hang up all the same", 0);
@@ -206,6 +215,57 @@ static void one(void)
     check(_dos_open(name("OTHER.DAT"), O_RDONLY, &f) == 0 && get(f, 2999) == 'x', "read after it", 0);
     _dos_close(f);
     printf("hanging up done\n");
+}
+
+/* ---- A second call between any two instructions of the first one where an interrupt could
+   come, as from the timer: the processor's single step mode makes it. */
+static unsigned inner;                  /* how many were answered */
+
+extern unsigned char ask_info(void);
+#pragma aux ask_info = "mov ax,0EC00h" "xor bx,bx" "int 2Fh" value [al] modify [ax bx cx dx si di es];
+
+static void __interrupt __far step(union INTPACK r)
+{
+    if (r.w.flags & 0x200)
+        inner += ask_info() == 0xFF;
+}
+
+static void stepped(unsigned char function, unsigned bx, unsigned char result)
+{
+    void (__interrupt __far *old)() = _dos_getvect(1);
+    void __far *ecnet_ = _dos_getvect(0x2F);
+    unsigned    a = EC_API << 8 | function, b = bx, c = 0x1234, d = 0x5678;
+
+    inner = 0;
+    _dos_setvect(1, step);
+    _asm {
+        mov  ax,a
+        mov  bx,b
+        mov  cx,c
+        mov  dx,d
+        push bp
+        pushf
+        pop  si
+        or   si,100h
+        push si
+        popf
+        pushf
+        call dword ptr ecnet_
+        pushf
+        pop  si
+        and  si,0FEFFh
+        push si
+        popf
+        pop  bp
+        mov  a,ax
+        mov  b,bx
+        mov  c,cx
+        mov  d,dx
+    }
+    _dos_setvect(1, old);
+    check((a & 255) == result && a >> 8 == EC_API, "stepped: AX", a);
+    check(b == bx && d == 0x5678, "stepped: BX, DX", b);
+    check(inner > 10, "stepped: calls in between", inner);
 }
 
 /* ---- two computers.  A step is over when there is a file for it. */
