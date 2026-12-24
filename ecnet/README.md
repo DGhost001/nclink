@@ -60,7 +60,7 @@ ECNET /D                                   deletes the cache file, when ECNET is
 `/B9600` sets another speed, `/N` is for a cable without CTS, `/CD:\MY.CAC` puts the cache
 elsewhere, `/C-` does without. With `/F`, `/U`, `/D` and `/H` also work if files are not completely on the server, `/H` also if
 files are open. The errorlevel is 0 if all is well: `ECNET` connected, `/W` everything sent.
-The drive takes 48 KB of memory, 37 KB without cache, and needs DOS or DCP 3.10 to 3.31 and a
+The drive takes 48 KB of memory, 36 KB without cache, and needs DOS or DCP 3.10 to 3.31 and a
 `LASTDRIVE` in CONFIG.SYS that has room for the letter. Only DCP 3.30 has been tested.
 
 - It works like a local drive, also for programs that are started from it, that lock parts of

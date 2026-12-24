@@ -405,7 +405,6 @@ static struct ofile *this_file(void)
 /* The start of reading and writing: the handle is good and we know the current state. */
 static word prepare(struct ofile *e, struct sft __far *t, struct source *from)
 {
-    static struct file_rec new;
     word error;
 
     if (e->error)
@@ -431,12 +430,12 @@ static word prepare(struct ofile *e, struct sft __far *t, struct source *from)
         }
         e->size = ANSWER(dword, 0);
         if (e->f) {
-            far_copy(&new, cache_record(e->f), sizeof(new));
-            new.size = e->size;
-            new.time = ANSWER(word, 4);
-            new.date = ANSWER(word, 6);
-            far_copy(new.md5, answer + 8, 16);
-            cache_update(e->f, &new);
+            far_copy(&new_rec, cache_record(e->f), sizeof(new_rec));
+            new_rec.size = e->size;
+            new_rec.time = ANSWER(word, 4);
+            new_rec.date = ANSWER(word, 6);
+            far_copy(new_rec.md5, answer + 8, 16);
+            cache_update(e->f, &new_rec);
         }
     }
     t->size        = e->size;
@@ -846,12 +845,12 @@ static word stat(const byte __far *name)
     return e == DEAD ? cached_stat(name + 2) : e;
 }
 
-/* tells the cache what the server has opened */
-static int opened(const byte __far *path, word n, struct file_rec *new)
+/* tells the cache what the server has opened: new_rec */
+static int opened(const byte __far *path, word n)
 {
-    far_copy(whole, new->md5, 16);
+    far_copy(whole, new_rec.md5, 16);
     whole_changes = changes;
-    whole_f       = new->size > 0xFFFFUL * PAGE ? NOFILE : cache_opened(path, n, new);
+    whole_f       = new_rec.size > 0xFFFFUL * PAGE ? NOFILE : cache_opened(path, n, &new_rec);
     return whole_f;
 }
 
@@ -883,7 +882,6 @@ static word search(struct found __far *d)
 
 static word find_first(const byte __far *name)
 {
-    static struct file_rec new;
     struct found __far *d = *(struct found __far * __far *) (sda + SDA_DTA);
     const byte __far   *last = last_part(name);
     struct entry        x;
@@ -914,12 +912,13 @@ static word find_first(const byte __far *name)
                 e = call(OPENDIR, 0, name + 2, n);
         if (!e) {
             d->handle = ANSWER(word, 0);
-            new.id    = ANSWER(dword, 2);
-            new.size  = ANSWER(dword, 6);
-            far_copy(new.md5, answer + 10, 16);
-            new.attr  = A_DIR;
-            new.kind  = KIND_DIR;
-            d->tag    = opened(name + 2, n, &new) ? *(dword *) new.md5 : 0;
+            new_rec.id    = ANSWER(dword, 2);
+            new_rec.size  = ANSWER(dword, 6);
+            far_copy(new_rec.md5, answer + 10, 16);
+            new_rec.time  = new_rec.date = 0;
+            new_rec.attr  = A_DIR;
+            new_rec.kind  = KIND_DIR;
+            d->tag    = opened(name + 2, n) ? *(dword *) new_rec.md5 : 0;
         } else if (e == DEAD && (f = cache_lookup(name + 2, n)) != NOFILE && cache_record(f)->kind == KIND_DIR) {
             d->handle = NOT_REMOTE;
             d->tag    = f_tag[f];
@@ -937,7 +936,6 @@ static word find_first(const byte __far *name)
 /* action 1: only an existing file, 2: create or empty it, 3: only create */
 static word do_open(const byte __far *name, byte action)
 {
-    static struct file_rec new;
     struct sft __far *t = MK_FP(regs.es, regs.di);
     const word        n = length(name + 2);
     byte              mode = (byte) regs.param, plain[11], fcb = 0, result;
@@ -974,11 +972,11 @@ static word do_open(const byte __far *name, byte action)
         }
         if (!cache_on || (o = new_file()) == 0)
             return DEAD;
-        far_copy(&new, cache_record(f), sizeof(new));
+        far_copy(&new_rec, cache_record(f), sizeof(new_rec));
         o->flags = STALE;               /* opened there when the line is up again */
         for (e = 0; e < NOPEN; e++)
             if (ofiles[e].state && ofiles[e].f == f && (ofiles[e].flags & MODIFIED))
-                new.size = ofiles[e].size;
+                new_rec.size = ofiles[e].size;
         result = 1;
     } else if (e)
         return e;
@@ -986,20 +984,20 @@ static word do_open(const byte __far *name, byte action)
         o = new_file();
         o->handle = ANSWER(word, 0);
         result    = ANSWER(byte, 2);
-        new.id    = ANSWER(dword, 3);
-        new.attr  = ANSWER(byte, 7);
-        new.time  = ANSWER(word, 8);
-        new.date  = ANSWER(word, 10);
-        new.size  = ANSWER(dword, 12);
-        new.kind  = KIND_FILE;
-        far_copy(new.md5, answer + 16, 16);
-        f = opened(name + 2, n, &new);
+        new_rec.id    = ANSWER(dword, 3);
+        new_rec.attr  = ANSWER(byte, 7);
+        new_rec.time  = ANSWER(word, 8);
+        new_rec.date  = ANSWER(word, 10);
+        new_rec.size  = ANSWER(dword, 12);
+        new_rec.kind  = KIND_FILE;
+        far_copy(new_rec.md5, answer + 16, 16);
+        f = opened(name + 2, n);
     }
     o->state   = F_OPEN;
     o->f       = f;
     o->mode    = mode;
-    o->id      = new.id;
-    o->size    = new.size;
+    o->id      = new_rec.id;
+    o->size    = new_rec.size;
     o->process = *(word __far *) (sda + SDA_PROCESS);
     if (fcb)
         o->flags |= ISFCB;
@@ -1019,9 +1017,9 @@ static word do_open(const byte __far *name, byte action)
     template(plain, last_part(name));
     far_copy(t->name, plain, 11);
     t->number  = o - ofiles + 1;
-    t->attr    = new.attr;
-    t->time    = new.time;
-    t->date    = new.date;
+    t->attr    = new_rec.attr;
+    t->time    = new_rec.time;
+    t->date    = new_rec.date;
     t->size    = o->size;
     t->pos     = 0;
     t->driver  = 0;

@@ -82,6 +82,10 @@ struct page {
 };
 extern struct page file_page;
 
+/* What the cache is to be told about a file; one for all, because each has 128 bytes.  Fill it
+   and use it without waiting in between: work() and all that calls it change it, too. */
+extern struct file_rec new_rec;
+
 /* ecres.asm */
 extern volatile byte work_left, retrying;
 extern byte __far   *indos;

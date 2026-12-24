@@ -6,7 +6,7 @@
 ; Memory: PSP | _TEXT | _DATA CONST _BSS | T_BSS | I_CONST I_DATA I_BSS | I_TEXT.
 ; T_BSS has the tables of the cache; without one it does not stay either.  All from
 ; _res_end on is only used while the program is loaded or run as a command.
-; Code in I_TEXT reaches _TEXT through far gates; all data is in DGROUP.
+; Code in I_TEXT reaches _TEXT through the gates at the end; all data is in DGROUP.
         cpu 8086
 
 API     equ 0ECh                ; our function of INT 2Fh, also in ecnet.h
@@ -435,37 +435,9 @@ _call_driver:
         sti
         ret
 
-; ---------------------------------------------------------------- gates
-; far calls from I_TEXT to near functions.  Not to be entered twice, which only
-; the program that is being loaded could do.
-%macro  gate 2
-        global %1
-        extern %2
-%1:     pop word [cs:gip]
-        pop word [cs:gcs]
-        call %2
-        push word [cs:gcs]
-        push word [cs:gip]
-        retf
-%endmacro
-        gate _g_ask_on, _ask_on
-        gate _g_ask_off, _ask_off
-        gate _g_ask_lines, _ask_lines
-        gate _g_ask_find_askorg, _ask_find_askorg
-        gate _g_rx_getc, _rx_getc
-        gate _g_rx_flush, _rx_flush
-        gate _g_tx_putc, _tx_putc
-        gate _g_far_copy, _far_copy
-        gate g_link_init_, link_init_
-        gate g_link_start_, link_start_
-        gate g_link_stop_, link_stop_
-        gate g_link_send_, link_send_
-        gate g_redir_init_, redir_init_
-        gate g_cache_io_, cache_io_
-        gate g_disk_io_, disk_io_
-        gate g_cache_hash_, cache_hash_
-gip     dw 0
-gcs     dw 0
+; the way back from a function that was called through a gate, see the end of this file
+gate_ret:
+        jmp I_TEXT:gate_back
 
 ; ---------------------------------------------------------------- only while loading
 ; It must be named in the header of the EXE file: DOS writes the start address below it.
@@ -547,3 +519,50 @@ int_:   push bp
 ; for INT 23h
 _ignore:
         iret
+
+; ---------------------------------------------------------------- gates
+; far calls from I_TEXT to near functions in _TEXT.  The function finds its parameters where a
+; near call puts them, and all registers as they were.  Not to be entered twice, which only the
+; program that is being loaded could do.
+%macro  gate 2
+        global %1
+        extern %2
+%1:     call gate_go
+        dw %2
+%endmacro
+        gate _g_ask_on, _ask_on
+        gate _g_ask_off, _ask_off
+        gate _g_ask_lines, _ask_lines
+        gate _g_ask_find_askorg, _ask_find_askorg
+        gate _g_rx_getc, _rx_getc
+        gate _g_rx_flush, _rx_flush
+        gate _g_tx_putc, _tx_putc
+        gate _g_far_copy, _far_copy
+        gate g_link_init_, link_init_
+        gate g_link_start_, link_start_
+        gate g_link_stop_, link_stop_
+        gate g_link_send_, link_send_
+        gate g_redir_init_, redir_init_
+        gate g_cache_io_, cache_io_
+        gate g_disk_io_, disk_io_
+        gate g_cache_hash_, cache_hash_
+
+gate_go:
+        pop word [cs:gate_to]           ; where the function's address is
+        pop word [cs:gate_ip]
+        pop word [cs:gate_cs]
+        push bx
+        mov bx,[cs:gate_to]
+        mov bx,[cs:bx]
+        mov [cs:gate_to],bx
+        pop bx
+        push word [cs:gate_end]
+        jmp far [cs:gate_to]
+gate_back:
+        push word [cs:gate_cs]
+        push word [cs:gate_ip]
+        retf
+gate_to  dw 0, _TEXT
+gate_end dw gate_ret
+gate_ip  dw 0
+gate_cs  dw 0

@@ -17,6 +17,7 @@
 
 struct ofile         ofiles[NOPEN];
 struct page          file_page;
+struct file_rec      new_rec;
 struct ec_sent       sent;
 dword                serial;
 volatile word        changes;
@@ -366,7 +367,6 @@ static void next_job(void)
    and conflict is its length. */
 void committed(struct ofile *e, const byte *answer, byte conflict)
 {
-    static struct file_rec new;
     struct ofile *o;
 
     if (conflict) {
@@ -375,15 +375,15 @@ void committed(struct ofile *e, const byte *answer, byte conflict)
     }
 
     if (e->f) {
-        far_copy(&new, cache_record(e->f), sizeof(new));
+        far_copy(&new_rec, cache_record(e->f), sizeof(new_rec));
         if (!conflict) {
-            new.size = *(dword *) answer;
-            new.time = *(word *) (answer + 4);
-            new.date = *(word *) (answer + 6);
-            new.attr |= 0x20;
-            far_copy(new.md5, answer + 8, 16);
+            new_rec.size = *(dword *) answer;
+            new_rec.time = *(word *) (answer + 4);
+            new_rec.date = *(word *) (answer + 6);
+            new_rec.attr |= 0x20;
+            far_copy(new_rec.md5, answer + 8, 16);
         }
-        cache_commit(e->f, &new, !conflict && !(e->flags & FOREIGN));
+        cache_commit(e->f, &new_rec, !conflict && !(e->flags & FOREIGN));
     }
     for (o = ofiles; o < ofiles + NOPEN; o++)
         if (o->state && o->id == e->id && (o != e || conflict || (e->flags & FOREIGN)))
@@ -510,7 +510,6 @@ static void answers(void)
 /* ---- called again and again */
 word work(void)
 {
-    static struct file_rec change;
     struct ofile *e;
 
     if (link_lost) {
@@ -537,14 +536,14 @@ word work(void)
         if ((e->flags & SAVE) && !(file_page.hi && file_page.key == e - ofiles + 1)) {
             e->flags &= ~SAVE;
             if (e->f && !e->error && !(e->flags & (NORECOVER | FOREIGN))) {
-                change.pending = e->flags & CREATED ? 2 : 1;
-                change.settime = (e->flags & SETTIME) != 0;
-                change.newsize = e->size;
-                change.limit   = e->limit;
-                change.serial  = e->serial;
-                change.newtime = e->time;
-                change.newdate = e->date;
-                cache_closed(e->f, &change);
+                new_rec.pending = e->flags & CREATED ? 2 : 1;
+                new_rec.settime = (e->flags & SETTIME) != 0;
+                new_rec.newsize = e->size;
+                new_rec.limit   = e->limit;
+                new_rec.serial  = e->serial;
+                new_rec.newtime = e->time;
+                new_rec.newdate = e->date;
+                cache_closed(e->f, &new_rec);
                 e->flags |= SAVED;
             }
         }
