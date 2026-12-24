@@ -26,6 +26,11 @@ ap.add_argument('--drive', action='store_true', help='test the network drive')
 ap.add_argument('--part', type=int, default=0, help='1: only ECDTEST, 2: only COMMAND.COM, 3: the line dies during COPY, '
                      '4: refusals while loading, a file that grows')
 ap.add_argument('--limit', type=float, default=100, help='seconds until it is stopped')
+ap.add_argument('--batch', help='run this batch file instead; ADDRESS is replaced')
+ap.add_argument('--exe', default=HERE + '/ECNET.EXE', help='another ECNET.EXE')
+ap.add_argument('--hd', help='use this hard disk image and keep the changes; made if it does not exist')
+ap.add_argument('--served', help='serve this folder; filled if it does not exist')
+ap.add_argument('--kill', type=float, default=0, help='pull the plug so many seconds after the start of the batch file')
 ap.add_argument('--show', action='store_true', help='show the whole output of --drive')
 a, args = ap.parse_known_args()
 if a.part == 3 and not a.cut:
@@ -208,8 +213,12 @@ echo BATCH OVER
 DEAD_TEST = r"""ecdtest /M >ectest.log
 ecnet n: ADDRESS >>ectest.log
 copy n:\hello.txt c:\copy.bin >>ectest.log
+dir n:\ >>ectest.log
 copy n:\big.bin c:\big.bin >>ectest.log
 ecdtest N: C:\REF >>ectest.log
+copy n:\hello.txt c:\copies >>ectest.log
+dir n:\hello.* >>ectest.log
+type n:\nofile.txt >>ectest.log
 ecnet >>ectest.log
 ecnet /u >>ectest.log
 ecdtest /M >>ectest.log
@@ -238,6 +247,10 @@ def grow():
             f.write(bytes((c,)))
 
 
+def from_disk(name):
+    return subprocess.run(['mtype', '-i', img + '@@8704', name], capture_output=True).stdout
+
+
 def check_drive(log, listing):
     """what is wrong in the output of the batch file"""
     log = log.replace('\r', '')
@@ -249,9 +262,13 @@ def check_drive(log, listing):
     if a.part == 3:
         free = [l for l in log.split('\n') if l.startswith('free ')]
         return [w for w, ok in (('questions: ' + ''.join(asked), asked == list('wua')), ('state', 'connection lost' in log),
+                                ('a cached file', from_disk('::COPIES/HELLO.TXT') == from_disk('::REF/HELLO.TXT') != b''),
+                                ('the cached directory', log.count('HELLO    TXT') == 2),
                                 ('unloading', 'ECNET is unloaded' in log), ('memory', len(free) == 2 and free[0] == free[1]),
                                 ('ECDTEST was not ended', 'files,' not in log)) if not ok]
     bad = [l for l in log.split('\n') if 'WRONG' in l]
+    if a.batch:
+        return [] if 'ecdtest N:' not in open(a.batch).read() or 'All right.' in log and not bad else bad or ['ECDTEST']
     if a.part != 2 and sorted(l for l in log.split('\n') if l.startswith('= ')) != listing:
         bad.append('the listing differs: ' + str(set(listing) ^ {l for l in log.split('\n') if l.startswith('= ')}))
     if a.part != 2 and 'All right.' not in log:
@@ -289,9 +306,15 @@ work = tempfile.mkdtemp(prefix='ecnet-')
 srv = None
 try:
     img = work + '/hd.img'
-    shutil.copy(ROOT + '/disks/dcp-hd.img', img)
-    os.mkdir(work + '/served')
-    listing = tree(work + '/served') if a.drive else None
+    shutil.copy(a.hd if a.hd and os.path.exists(a.hd) else ROOT + '/disks/dcp-hd.img', img)
+    if a.served:
+        fresh = not os.path.exists(a.served)
+        os.makedirs(a.served, exist_ok=True)
+        os.symlink(os.path.realpath(a.served), work + '/served')
+    else:
+        fresh = True
+        os.mkdir(work + '/served')
+    listing = tree(work + '/served') if a.drive and fresh else None
     srv = subprocess.Popen([sys.executable, HERE + '/../ecnetd.py', '--listen', '127.0.0.1:0', '-v', work + '/served']
                            + (['--password', 'secret'] if a.part == 4 else []),
                            stdout=open(work + '/server.log', 'w'), stderr=subprocess.STDOUT)
@@ -319,12 +342,16 @@ try:
             lines = [l for l in lines if l.startswith(('ecdtest', 'ecnet', 'echo'))]
         if a.part == 2:
             lines = [l for l in lines if not l.startswith('ecdtest N:')]
+        if a.batch:
+            lines = open(a.batch).readlines()
         open(work + '/T.BAT', 'w', newline='').write(
             ''.join(lines).replace('\\\\', '\\').replace('ADDRESS', f'127.0.0.1:{port}').replace('\n', '\r\n'))
-        subprocess.run(['mcopy', '-s', '-i', img + '@@8704', work + '/served', '::REF'], check=True)
+        for d in ('REF', 'COPIES'):
+            subprocess.run(['mdeltree', '-i', img + '@@8704', '::' + d], stderr=subprocess.DEVNULL)
+        subprocess.run(['mcopy', '-s', '-i', img + '@@8704', os.path.realpath(work + '/served'), '::REF'], check=True)
         subprocess.run(['mmd', '-i', img + '@@8704', '::COPIES'], check=True)
-        for f in ('ECNET', 'ECDTEST'):
-            subprocess.run(['mcopy', '-o', '-i', img + '@@8704', f'{HERE}/{f}.EXE', '::'], check=True)
+        for f in (a.exe, HERE + '/ECDTEST.EXE'):
+            subprocess.run(['mcopy', '-o', '-i', img + '@@8704', f, '::'], check=True)
     for f in (work + '/AUTOEXEC.BAT', work + '/T.BAT', HERE + '/ECTEST.EXE'):
         subprocess.run(['mcopy', '-o', '-i', img + '@@8704', f, '::'], check=True)
     cfg = [l for f in ('ask.args', 'hd.args') for l in open(f'{ROOT}/harness/{f}').read().split('\n') if l]
@@ -332,7 +359,20 @@ try:
     ecrun = [sys.executable, ROOT + '/harness/ecrun.py', '--tree', a.tree, *cfg, '--cfg', f'Hard disks|hdd_01_fn={img}']
     start = ['wait text 100000 C:\\>', 'step 1500', 'type t\\n']
     r = run([*ecrun, '--serve', work + '/vm', *start])
-    watch(work + '/vm/s')
+    if a.kill:
+        with socket.socket(socket.AF_UNIX) as sock:     # leave the emulator running, then kill it
+            sock.connect(work + '/vm/s')
+            f = sock.makefile('rwb')
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < a.kill:
+                f.write(b'step 50\n'); f.flush(); f.readline()
+            for g in groups:
+                os.killpg(g, signal.SIGKILL)
+            time.sleep(0.5)
+        groups.clear()
+        print(f'killed after {a.kill} s')
+    else:
+        watch(work + '/vm/s')
     log = subprocess.run(['mtype', '-i', img + '@@8704', '::ECTEST.LOG'], capture_output=True).stdout.decode('cp437')
     if a.drive:
         bad = check_drive(log, listing)
@@ -341,6 +381,8 @@ try:
         log = '' if bad else 'Done.'
     else:
         print(log.replace('\r', ''), end='')
+    if a.kill:
+        sys.exit(0)
     ok = 'Done.' in log and 'WRONG' not in log or '0 wrong' in log
     if not ok:
         print('--- emulator\n' + r.stdout[-2500:] + r.stderr[-1500:])
@@ -356,4 +398,6 @@ finally:
             pass
     if srv:
         srv.terminate(); srv.wait()
+    if a.hd:
+        shutil.copy(img, a.hd)
     shutil.rmtree(work, ignore_errors=True)

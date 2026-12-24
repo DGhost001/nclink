@@ -4,8 +4,8 @@ A network drive for DOS over a serial line and a modem that dials IP addresses
 ([Zimodem](https://github.com/bozimmerman/Zimodem), or the modem of
 [86Box](https://86box.net)), made for the Robotron EC 1834 at 19200 baud.
 
-So far: the server, a test client, and for DOS a drive that can only be read. Writing,
-the local cache and dialing again after a lost connection do not exist yet.
+So far: the server, a test client, and for DOS a drive with a local cache that can only
+be read. Writing and dialing again after a lost connection do not exist yet.
 
 | File | |
 | --- | --- |
@@ -47,23 +47,41 @@ ECNET 192.168.1.10:1834 [/Ppassword]       dials and adds the next free drive le
 ECNET N: 192.168.1.10:1834                 the same with a chosen letter
 ECNET                                      shows the state
 ECNET /U                                   hangs up and removes the drive
+ECNET /D                                   deletes the cache file
 ```
 
-`/B9600` sets another speed, `/N` is for a cable without CTS. The drive takes 14 KB of
-memory and needs DOS or DCP 3.10 to 3.31 and a `LASTDRIVE` in CONFIG.SYS that has room
+`/B9600` sets another speed, `/N` is for a cable without CTS, `/CD:\MY.CAC` puts the cache
+elsewhere, `/C-` does without. The drive takes 34 KB of memory, 22 KB without cache, and needs DOS or DCP 3.10 to 3.31 and a `LASTDRIVE` in CONFIG.SYS that has room
 for the letter. Only DCP 3.30 has been tested.
 
 - Everything that reads works: `DIR`, `CD`, `COPY` from it, programs and batch files
   started from it, also old programs that use FCBs. Whatever writes gets "access denied".
-- Nothing is cached, except one page of 512 bytes: starting a program of 40 KB takes
-  about 25 seconds each time.
 - If the line is lost, DOS reports after 30 to 40 seconds that the drive is not ready.
   Retry does not help yet: `ECNET /U`, then load it again.
+
+### The cache
+
+`C:\ECNET.CAC` has 1 MB and is made the first time. It keeps 1856 pages of 512 bytes of up to
+240 files and directories; what was not used for longest goes first. It outlives
+switching the computer off.
+
+- Each time a file or directory is opened the server is asked for its MD5. If that is the
+  same, nothing more is transferred; if not, the MD5s of the pages show which ones are still right.
+- Without a connection, files and directories in the cache can still be read.
+- A file that is changed on the server while it is open here is read past the cache.
+- ECNET writes to the sectors of this file directly, without DOS. It therefore has the
+  attributes read-only, hidden and system: do not remove them, and do not run a
+  program that rearranges the disk, **while ECNET is loaded**. When loading, ECNET checks
+  that the sectors are where it expects them, and does without the cache if not.
+- The cache must be on a local disk with 512-byte sectors, and works with DOS or DCP up
+  to 3.30.
 
 | File | |
 | --- | --- |
 | `ecnet.c` | command line, loading and unloading; not resident |
 | `ecredir.c` | the drive: DOS's network redirector, INT 2Fh AH=11h |
+| `eccache.c` | the cache |
+| `i_cache.c` | makes or finds the cache file; not resident |
 | `ecres.asm` | the INT 2Fh handler, "not ready", the layout in memory |
 | `omfinit.py` | puts object files into the part that does not stay resident |
 | `ecask.asm` | the ASK by interrupt, ring buffers, frames |
@@ -72,6 +90,7 @@ for the letter. Only DCP 3.30 has been tested.
 | `ectest.c` | `ECTEST`: test of the line: speed, errors, CPU load |
 | `ecdtest.c` | `ECDTEST N: C:\REF`: compares the drive with a copy of the served folder |
 | `emutest.py` | runs both in the emulated EC 1834, also with a bad or slow line |
+| `emucache.py` | looks for wrong data from the cache: files changed meanwhile, power failure |
 
 **ASKORG must not be loaded**: the program works with the ASK itself, and only with
 the modem at COM1. The modem must be set to 19200 baud, 8N1, no or RTS/CTS flow control.

@@ -23,6 +23,9 @@ struct ecnet_info {
     unsigned short resent, bad, timeouts, overruns;
     unsigned short divisor;         /* 115200 / speed */
     unsigned char  flow, unused;    /* CTS is looked at */
+    unsigned char  cache, unused2;  /* 0 = none, 1 = in use, 2 = off after a disk error */
+    unsigned short pages;           /* in the cache */
+    unsigned long  hits, misses;    /* pages from the cache and from the server */
     char           address[64];
 };
 #pragma pack()

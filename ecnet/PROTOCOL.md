@@ -71,7 +71,7 @@ terminator; the length of the message ends them.
 | 33 RENAME | old path, 00, new path | |
 | 34 SETATTR | attr b, path | |
 
-(b = 1, w = 2, d = 4 bytes; MD5 = 16 bytes; types in hex)
+Handles are 1 to FFFEh. (b = 1, w = 2, d = 4 bytes; MD5 = 16 bytes; types in hex)
 
 - **OPEN** `mode` is the DOS open mode: access in bits 0–2, share mode in bits 4–6.
   `action` 1 opens an existing file, 2 creates or empties, 3 only creates.
@@ -115,7 +115,8 @@ a range that another handle has locked fail with 21h. CLOSE removes the locks.
 **40 INVALIDATE**, server to client: id d, serial w. The contents of a file that the
 client has open were changed by another client or on the host (noticed within about
 a second). The client discards what it knows about it and answers C0h with the
-same 6 bytes. A change committed by another client is always reported before a
+same 6 bytes. The message comes before any answer to READ or MD5 that has the new
+contents, so data and MD5 belong together if none came in between. A change committed by another client is always reported before a
 LOCK that follows it is granted.
 
 ## 6. Lost connections

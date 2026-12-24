@@ -315,8 +315,8 @@ class Session:
         s.serial = 0
 
     def add(s, h):
-        for _ in range(0xFFFF):
-            s.last = s.last % 0xFFFF + 1
+        for _ in range(0xFFFE):                  # FFFF is never used, the client needs it
+            s.last = s.last % 0xFFFE + 1
             if s.last not in s.handles:
                 s.handles[s.last] = h
                 return s.last
@@ -654,9 +654,15 @@ class Server:
             raise DosError(E_DENIED)
         s.refresh(h.node)
         s.check_locks(h, page * PAGE, (page + count) * PAGE)
-        with s.base(h) as f:
-            size = os.fstat(f.fileno()).st_size
-            return b''.join(h.page(f, p, size) for p in range(page, page + count))
+        for _ in range(3):
+            ext = h.node.ext
+            with s.base(h) as f:
+                size = os.fstat(f.fileno()).st_size
+                data = b''.join(h.page(f, p, size) for p in range(page, page + count))
+            s.refresh(h.node)
+            if h.node.ext == ext:
+                break                            # the client hears of a change before it gets new data
+        return data
 
     def base(s, h):
         """the host file as this handle should see it"""

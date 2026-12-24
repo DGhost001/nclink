@@ -21,6 +21,7 @@ typedef unsigned long  dword;
 #define rx_getc         g_rx_getc
 #define rx_flush        g_rx_flush
 #define tx_putc         g_tx_putc
+#define far_copy        g_far_copy
 #define link_init       g_link_init
 #define link_start      g_link_start
 #define link_stop       g_link_stop
@@ -68,7 +69,7 @@ int      __cdecl rx_frame(void);
 void     GATE __cdecl tx_putc(int c);
 unsigned __cdecl tx_used(void);
 void     __cdecl tx_frame(void *head, const void __far *a, unsigned na, const void __far *b, unsigned nb);
-void     __cdecl far_copy(void __far *to, const void __far *from, unsigned n);
+void     GATE __cdecl far_copy(void __far *to, const void __far *from, unsigned n);
 
 /* ---- eclink.c */
 enum { HELLO = 0x10, PING, BYE, STAT = 0x18, DISKSPACE,

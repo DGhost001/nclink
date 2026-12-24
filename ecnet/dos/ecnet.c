@@ -8,26 +8,21 @@
 #include <i86.h>
 #include "eclink.h"
 #include "ecredir.h"
+#include "eccache.h"
+#include "ecinit.h"
 
 int start_here(void);               /* not main(): that would bring in the C library */
 
-struct dosregs { word ax, bx, cx, dx, si, di, ds, es, cf; };
-extern void __cdecl dos(struct dosregs *r);
-extern void __cdecl multiplex(struct dosregs *r);
 extern void __cdecl __interrupt __far ignore(void);
-extern byte res_end[];
-#pragma aux res_end "_*"
 
-static struct dosregs r;
+struct dosregs r;
 static byte           is_on;    /* the ASK is ours */
-static char           address[64], password[32];
+static char           address[64], password[32], cache_name[72] = "C:\\ECNET.CAC";
 static word           divisor = 6;     /* 115200 / speed */
 
-static word data_segment(void);
-#pragma aux data_segment = "mov ax,ds" value [ax];
 
 /* ---- DOS */
-static word call(word ax)
+word call(word ax)
 {
     r.ax = ax;
     if (!r.ds)
@@ -36,7 +31,7 @@ static word call(word ax)
     return r.ax;
 }
 
-static void put(const char *s)
+void put(const char *s)
 {
     word n = 0;
 
@@ -59,7 +54,7 @@ static void put_far(const char __far *s)
 }
 
 /* without a division: the library's would be in the resident part */
-static void put_number(dword n)
+void put_number(dword n)
 {
     static const dword power[] = { 1000000000, 100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10, 1 };
     char text[11];
@@ -134,7 +129,18 @@ static int status(void)
     put_number(i->timeouts);
     put(" timeouts, ");
     put_number(i->overruns);
-    put(" characters lost\r\n");
+    put(" characters lost\r\nCache: ");
+    if (i->cache == 1) {
+        put_number(i->pages);
+        put(" of ");
+        put_number(PAGES);
+        put(" pages in use; ");
+        put_number(i->hits);
+        put(" pages read from it, ");
+        put_number(i->misses);
+        put(" from the server\r\n");
+    } else
+        put(i->cache ? "off after a disk error\r\n" : "none\r\n");
     return i->link == LINK_UP ? 0 : 1;
 }
 
@@ -264,6 +270,12 @@ static int load(int wanted)
         return fail("DOS does not tell where its data area is.");
     sda = MK_FP(r.ds, r.si);
 
+    if (cache_name[0] && (problem = cache_open(cache_name)) != 0) {
+        put(cache_name);
+        put(": ");
+        put(problem);
+        put(" Loading without a cache.\r\n");
+    }
     link_init();
     ask_on(divisor, 0);
     is_on = 1;
@@ -287,15 +299,28 @@ static int load(int wanted)
     if ((problem = hello(answer)) != 0)
         return fail(problem);
 
+    if (cache_on)
+        cache_load(*(dword *) (answer + 2));
+
     /* from here on nothing can go wrong */
     for (i = 0; (info.address[i] = address[i]) != 0; i++)
         ;
     info.divisor = divisor;
     info.flow    = ask_flow;
+    info.cache   = cache_on;
     redir_init(d, sda, cds);
     put("Drive ");
     put_drive(d);
     put(" is connected. ECNET /U removes it.\r\n");
+    if (cache_on) {
+        put("Cache ");
+        put(cache_name);
+        put(": ");
+        put_number(cache_pages());
+        put(" of ");
+        put_number(PAGES);
+        put(" pages in use.\r\n");
+    }
 
     r.ds = 0;
     r.es = *(word __far *) MK_FP(psp, 0x2C);
@@ -306,7 +331,7 @@ static int load(int wanted)
         call(0x3E00);                   /* also ends a redirection */
     }
     r.ds = 0;
-    r.dx = data_segment() - psp + (((word) res_end + 15) >> 4);
+    r.dx = data_segment() - psp + (((word) (cache_on ? res_end : res_small) + 15) >> 4);
     call(0x3100);
     return 0;                           /* never */
 }
@@ -336,9 +361,11 @@ static int speed(const char *s)
 
 static int usage(void)
 {
-    put("ECNET [N:] HOST:PORT [/Ppassword] [/Bbaud] [/N]   connects a network drive\r\n"
-        "ECNET                                             shows its state\r\n"
-        "ECNET /U                                          removes it\r\n"
+    put("ECNET [N:] HOST:PORT [/Ppassword] [/Cfile] [/Bbaud] [/N]   connects a network drive\r\n"
+        "ECNET                                                      shows its state\r\n"
+        "ECNET /U                                                   removes it\r\n"
+        "ECNET /D [/Cfile]                                          deletes the cache file\r\n"
+        "/C: the cache, 1 MB, otherwise C:\\ECNET.CAC; /C-: none.\r\n"
         "/N: do not look at CTS.  Baud: at most 19200, which is the default.\r\n");
     return 2;
 }
@@ -367,6 +394,7 @@ int start_here(void)
         if (word_[0] == '/') {
             switch (upper(word_[1])) {
             case 'U': off = 1; break;
+            case 'D': off = 2; break;
             case 'N': ask_flow = 0; break;
             case 'B':
                 if (!speed(word_ + 2))
@@ -375,6 +403,14 @@ int start_here(void)
             case 'P':
                 for (i = 0; i < sizeof(password) - 1 && (password[i] = word_[i + 2]) != 0; i++)
                     ;
+                break;
+            case 'C':
+                for (i = 0; i < sizeof(cache_name) - 1 && (cache_name[i] = upper(word_[i + 2])) != 0; i++)
+                    ;
+                if (cache_name[0] == '-')
+                    cache_name[0] = 0;
+                else if (!cache_name[0])
+                    return usage();
                 break;
             default:
                 return usage();
@@ -386,6 +422,19 @@ int start_here(void)
                 ;
         else
             return usage();
+    }
+    if (off == 2) {
+        if (address[0] || !cache_name[0])
+            return usage();
+        if (resident()) {
+            put("ECNET is loaded. ECNET /U first.\r\n");
+            return 1;
+        }
+        put(cache_name);
+        put(": ");
+        put(cache_delete(cache_name));
+        put("\r\n");
+        return 0;
     }
     if (off)
         return address[0] ? usage() : unload();

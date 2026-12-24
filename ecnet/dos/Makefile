@@ -1,13 +1,14 @@
 # ECNET for DOS: Open Watcom and nasm.   make WATCOM=/opt/owc
+# make TINY=1 in a copy of this folder: a cache of 64 pages and 8 files, for tests
 WATCOM ?= /opt/owc
 export WATCOM
 export INCLUDE := $(WATCOM)/h
 BIN    := $(WATCOM)/binl
-CFLAGS := -zq -0 -ms -os -s -wx -we
+CFLAGS := -zq -0 -ms -os -s -wx -we $(TINY:%=-dPAGES=64 -dFILES=8)
 
 all: ECNET.EXE ECTEST.EXE ECDTEST.EXE
 
-ECNET.EXE: ecnet.lnk ecres.o ecask.o eclink.o ecredir.o ecnet.o i_modem.o
+ECNET.EXE: ecnet.lnk ecres.o ecask.o eclink.o ecredir.o eccache.o ecnet.o i_cache.o i_modem.o
 	$(BIN)/wlink lib $(WATCOM)/lib286/dos/clibs @$<
 
 ECTEST.EXE: ectest.o ecmodem.o eclink.o ecask.o
@@ -16,12 +17,12 @@ ECTEST.EXE: ectest.o ecmodem.o eclink.o ecask.o
 ECDTEST.EXE: ecdtest.o
 	$(BIN)/wlink option quiet option map=ecdtest.map system dos option stack=4k name $@ file $<
 
-%.o: %.c eclink.h ecredir.h ecnet.h
+%.o: %.c eclink.h ecredir.h ecnet.h eccache.h
 	$(BIN)/wcc $(CFLAGS) -fo=$@ $<
 %.o: %.asm
-	nasm -f obj -o $@ $<
+	nasm -f obj $(TINY:%=-DPAGES=64 -DFILES=8) -o $@ $<
 # only there while loading
-ecnet.o: ecnet.c eclink.h ecredir.h ecnet.h omfinit.py
+ecnet.o i_cache.o: %.o: %.c eclink.h ecredir.h ecnet.h eccache.h omfinit.py
 	$(BIN)/wcc $(CFLAGS) -zl -dINIT -fo=$@ $<
 	python3 omfinit.py $@
 i_modem.o: ecmodem.c eclink.h omfinit.py

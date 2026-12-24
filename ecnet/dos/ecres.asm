@@ -3,26 +3,45 @@
 ;
 ; ecres.asm - ECNET.EXE: its layout in memory, the INT 2Fh handler, the start.
 ;
-; Memory: PSP | _TEXT | _DATA CONST _BSS | I_CONST I_DATA I_BSS | I_TEXT.  All from
+; Memory: PSP | _TEXT | _DATA CONST _BSS | T_BSS | I_CONST I_DATA I_BSS | I_TEXT.
+; T_BSS has the tables of the cache; without one it does not stay either.  All from
 ; _res_end on is only used while the program is loaded or run as a command.
 ; Code in I_TEXT reaches _TEXT through far gates; all data is in DGROUP.
         cpu 8086
 
 API     equ 0ECh                ; our function of INT 2Fh, also in ecnet.h
-RSTACK  equ 768
+RSTACK  equ 1280
+%ifndef PAGES
+%define PAGES 1856              ; also in eccache.h
+%define FILES 240
+%endif
 ISTACK  equ 1024
 
         segment _TEXT public align=1 class=CODE
         segment _DATA public align=2 class=DATA
         segment _BSS public align=2 class=BSS
+        segment T_BSS public align=16 class=T_BSS
         segment I_CONST public align=16 class=I_DATA
         segment I_BSS public align=2 class=I_BSS
         segment I_TEXT public align=1 class=I_CODE
-        group DGROUP _DATA _BSS I_CONST I_BSS
+        group DGROUP _DATA _BSS T_BSS I_CONST I_BSS
 
         global _small_code_, _int2f, _old2f, _rg, _res_end, _psp, _allowed
         global _dos, _multiplex, _ignore
         extern _redir, start_here_
+
+        global _res_small, _pg_page, _pg_stamp, _pg_file, _pg_old, _f_tag, _f_hash, _f_stamp, _f_open
+        global _pg_find, _pg_oldest, _call_driver
+        segment T_BSS
+_res_small:
+_pg_page  resw PAGES            ; which page of the file
+_pg_stamp resw PAGES            ; when it was used
+_pg_file  resb PAGES            ; 1 to FILES, 0 = free
+_pg_old   resb PAGES/8          ; bit = 1: from an older version of the file, or not known
+_f_tag    resd FILES+1          ; start of the MD5
+_f_hash   resw FILES+1          ; of the name, 0 = free
+_f_stamp  resw FILES+1
+_f_open   resb FILES+1
 
         segment I_CONST
 _res_end:
@@ -158,6 +177,102 @@ _int2f: cmp ah,11h
         jmp [cs:ret_ip]
 ret_ip  dw 0
 
+; ---------------------------------------------------------------- cache
+; int pg_find(int from, unsigned page, int file);  the next slot that has this page, or -1
+_pg_find:
+        push bp
+        mov bp,sp
+        push bx
+        push di
+        push es
+        push ds
+        pop es
+        cld
+        mov di,[bp+4]
+        mov cx,PAGES
+        sub cx,di
+        jbe .no
+        shl di,1
+        add di,_pg_page
+        mov ax,[bp+6]
+        mov dl,[bp+8]
+.next:  repne scasw
+        jne .no
+        mov bx,di
+        sub bx,_pg_page+2
+        shr bx,1
+        cmp [_pg_file+bx],dl
+        je .yes
+        jcxz .no
+        jmp .next
+.no:    mov bx,-1
+.yes:   mov ax,bx
+        pop es
+        pop di
+        pop bx
+        pop bp
+        ret
+
+; unsigned pg_oldest(void);  the smallest stamp of a used slot, FFFF = none is used
+_pg_oldest:
+        push bx
+        push si
+        cld
+        mov si,_pg_stamp
+        xor bx,bx
+        mov dx,-1
+        mov cx,PAGES
+.next:  lodsw
+        cmp ax,dx
+        jae .no
+        cmp byte [_pg_file+bx],0
+        je .no
+        mov dx,ax
+.no:    inc bx
+        loop .next
+        mov ax,dx
+        pop si
+        pop bx
+        ret
+
+; void call_driver(void far *driver, void *packet);  as DOS does it
+_call_driver:
+        push bp
+        mov bp,sp
+        push bx
+        push si
+        push di
+        push ds
+        push es
+        mov bx,[bp+8]
+        push ds
+        pop es
+        lds si,[bp+4]
+        push bp
+        push ds
+        push word [si+8]        ; interrupt entry
+        push ds
+        push word [si+6]        ; strategy entry
+        mov bp,sp
+        push es
+        push bx
+        call far [bp]
+        pop bx
+        pop es
+        mov bp,sp
+        call far [bp+4]
+        add sp,8
+        pop bp
+        pop es
+        pop ds
+        pop di
+        pop si
+        pop bx
+        pop bp
+        cld
+        sti
+        ret
+
 ; ---------------------------------------------------------------- gates
 ; far calls from I_TEXT to near functions.  Not to be entered twice, which only
 ; the program that is being loaded could do.
@@ -178,11 +293,15 @@ ret_ip  dw 0
         gate _g_rx_getc, _rx_getc
         gate _g_rx_flush, _rx_flush
         gate _g_tx_putc, _tx_putc
+        gate _g_far_copy, _far_copy
         gate g_link_init_, link_init_
         gate g_link_start_, link_start_
         gate g_link_stop_, link_stop_
         gate g_link_send_, link_send_
         gate g_redir_init_, redir_init_
+        gate g_cache_io_, cache_io_
+        gate g_disk_io_, disk_io_
+        gate g_cache_hash_, cache_hash_
 gip     dw 0
 gcs     dw 0
 
