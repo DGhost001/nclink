@@ -6,7 +6,7 @@ export INCLUDE := $(WATCOM)/h
 BIN    := $(WATCOM)/binl
 CFLAGS := -zq -0 -ms -os -s -wx -we $(TINY:%=-dPAGES=64 -dFILES=8)
 
-all: ECNET.EXE ECTEST.EXE ECDTEST.EXE ECWTEST.EXE
+all: ECNET.EXE ECTEST.EXE ECDTEST.EXE ECWTEST.EXE ECATEST.EXE
 
 ECNET.EXE: ecnet.lnk ecres.o ecask.o eclink.o ecredir.o ecwrite.o eccache.o ecnet.o i_cache.o i_modem.o
 	$(BIN)/wlink lib $(WATCOM)/lib286/dos/clibs @$<
@@ -16,7 +16,8 @@ ECTEST.EXE: ectest.o ecmodem.o eclink.o ecask.o
 
 ECDTEST.EXE: ecdtest.o
 ECWTEST.EXE: ecwtest.o
-ECDTEST.EXE ECWTEST.EXE:
+ECATEST.EXE: ecatest.o
+ECDTEST.EXE ECWTEST.EXE ECATEST.EXE:
 	$(BIN)/wlink option quiet option map=$(<:.o=.map) system dos option stack=4k name $@ file $<
 
 %.o: %.c eclink.h ecredir.h ecnet.h eccache.h ecfile.h

@@ -18,7 +18,6 @@
 struct ofile         ofiles[NOPEN];
 struct page          file_page;
 struct ec_sent       sent;
-word                 close_error;       /* of the last COMMIT or CLOSE */
 dword                serial;
 volatile word        changes;
 
@@ -175,7 +174,6 @@ void release(struct ofile *e, word error)
         file_page.key = file_page.hi = 0;
     e->state    = F_FREE;
     e->error    = (byte) error;
-    close_error = error;
 }
 
 /* ---- sending */
@@ -403,10 +401,11 @@ static void job_done(void)
         return;                         /* session_lost() has seen to it, or will */
     if (error == E_CONFLICT && (job_kind == J_COMMIT || job_kind == J_CLOSE)) {
         committed(e, job_answer, job.got);
-        e->want     = 0;
-        close_error = E_CONFLICT;
+        e->refused = E_CONFLICT;
         if (job_kind == J_CLOSE)
             release(e, E_CONFLICT);
+        else if (e->want == W_COMMIT)
+            e->want = 0;
         return;
     }
     switch (job_kind) {
@@ -449,8 +448,9 @@ static void job_done(void)
         e->flags &= ~FIXSIZE;
         break;
     case J_COMMIT:
-        close_error = error;
-        e->want = 0;
+        e->refused = error;
+        if (e->want == W_COMMIT)        /* it may have been closed since */
+            e->want = 0;
         if (!error)
             committed(e, job_answer, 0);
         return;                         /* after an error the changes are still there */
@@ -584,18 +584,34 @@ word ready(struct ofile *e)
 
 word reach(struct ofile *e, byte want)
 {
-    close_error = 0;
-    e->want = want;
+    if (want == W_COMMIT)
+        e->refused = 0;
+    if (e->want < want)
+        e->want = want;
     work();
     while (e->want) {
         if (!online()) {
-            if (want == W_SYNC)
+            if (e->want == W_SYNC)
                 e->want = 0;
             return DEAD;
         }
         work();
     }
-    return e->error ? e->error : close_error;
+    return e->error ? e->error : want == W_COMMIT ? e->refused : 0;
+}
+
+/* The answer to a COMMIT means that all changes are in the file: none may be added before it. */
+word settled(struct ofile *e)
+{
+    while (e->want == W_COMMIT) {
+        if (!online()) {
+            if (job_file == e)
+                return DEAD;
+            e->want = 0;
+        } else
+            work();
+    }
+    return 0;
 }
 
 word closings(void)

@@ -467,7 +467,7 @@ try:
             subprocess.run(['mdeltree', '-i', img + '@@8704', '::' + d], stderr=subprocess.DEVNULL)
         subprocess.run(['mcopy', '-s', '-i', img + '@@8704', os.path.realpath(work + '/served'), '::REF'], check=True)
         subprocess.run(['mmd', '-i', img + '@@8704', '::COPIES'], check=True)
-        for f in (a.exe, HERE + '/ECDTEST.EXE', HERE + '/ECWTEST.EXE'):
+        for f in (a.exe, HERE + '/ECDTEST.EXE', HERE + '/ECWTEST.EXE', HERE + '/ECATEST.EXE'):
             subprocess.run(['mcopy', '-o', '-i', img + '@@8704', f, '::'], check=True)
     for f in (work + '/AUTOEXEC.BAT', work + '/T.BAT', HERE + '/ECTEST.EXE'):
         subprocess.run(['mcopy', '-o', '-i', img + '@@8704', f, '::'], check=True)

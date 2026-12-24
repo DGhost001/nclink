@@ -126,6 +126,7 @@ void cache_check(int slot, const byte *md5);
 void cache_store(int f, word page, word count, const byte __far *from, const byte *md5);
 void cache_flush(void);
 void cache_forget(const char __far *path, word n);
+void cache_empty(void);         /* all but files that are open or not sent */
 /* writing.  0 = no room: everything is waiting to be sent */
 word cache_write(int f, word page, word count, const byte __far *from, dword serial);
 byte cache_change(int f, word page, const byte *from, word lo, word hi, dword serial);

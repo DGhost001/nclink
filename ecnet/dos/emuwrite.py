@@ -4,7 +4,8 @@
 """emuwrite.py [--exe ECNET.EXE] [--tree 86BOX] [NAMES]
 
 What becomes of files when something goes wrong while ECNET.EXE writes them: the power
-fails, others change them, the line dies, the server's disk is full.  Each test has
+fails, others change them, the line dies, the server's disk is full.  Also the interface for
+programs, the commands of ECNET.EXE, and two computers at once (ecatest.c).  Each test has
 its own emulated EC 1834 (emutest.py); all run at the same time."""
 import argparse, os, re, shutil, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -132,33 +133,78 @@ def dead(m):
         m.file('BIG2.BIN', big(20))
 
 
-def two(m):
-    """two computers count in the same file"""
+def pair(m, first, second):
+    """two computers with one server; returns what each printed"""
     log = open(m.top + '/log', 'w')
-    open(m.served + '/COUNT.DAT', 'wb').write(b'000000')
     srv = subprocess.Popen([sys.executable, HERE + '/../ecnetd.py', '--listen', '127.0.0.1:0', '-v', m.served], stdout=log, stderr=log)
     try:
         while '127.0.0.1:' not in (text := open(m.top + '/log').read()):
             time.sleep(0.1)
         port = text.split('127.0.0.1:')[1].split()[0].strip('.,')
-        other = Machine('two2')
+        other, out = Machine('two2'), []
         shutil.rmtree(other.served); os.symlink(m.served, other.served)
-        lines = [LOAD, r'ecwtest /L n:\count.dat 6 >>ectest.log', 'ecnet >>ectest.log', *RELOAD[1:]]
-        t = threading.Thread(target=other.run, args=(['ecdtest /M >>nul'] * 3 + lines, '--server', port))
+        lines = lambda what: [LOAD, what + ' >>ectest.log', 'ecnet >>ectest.log', *RELOAD[1:]]
+        t = threading.Thread(target=lambda: out.append(other.run(['ecdtest /M >>nul'] * 3 + lines(second), '--server', port)))
         t.start()
-        out = m.run(lines, '--server', port)
+        out.insert(0, m.run(lines(first), '--server', port))
         t.join()
         m.out += other.out + open(m.top + '/log').read()[-6000:]
         m.bad += other.bad
         shutil.rmtree(other.top, ignore_errors=True)
     finally:
         srv.terminate(); srv.wait()
-    if (m.out).count('counted 30 times') != 2 or 'WRONG' in m.out:
-        m.bad.append('ECWTEST')
-    m.file('COUNT.DAT', b'000060'); m.memory(out)
+    for x in out:
+        m.memory(x)
+        if 'WRONG' in x:
+            m.bad.append('WRONG')
+    return out
 
 
-TESTS = [power_new, power_open, power_edit, power_conflict, power_done, conflict, full, dead, two]
+def two(m):
+    """two computers count in the same file"""
+    open(m.served + '/COUNT.DAT', 'wb').write(b'000000')
+    for x in pair(m, *[r'ecwtest /L n:\count.dat 6'] * 2):
+        m.says(x, 'counted 30 times')
+    m.file('COUNT.DAT', b'000060')
+
+
+def turns(m):
+    """two computers: sharing, locks, who sees what when"""
+    for x in pair(m, 'ecatest n:\\ A', 'ecatest n:\\ B'):
+        m.says(x, 'All right.')
+    m.file('SHARED.DAT', b'5' + b'1' * 999 + b'2' * 50 + b'4' + b'3' * 9 + b'2' * 40 + b'1' * 1400 + b'2' + b'1' * 499)
+
+
+def api(m, *options):
+    """the interface for programs"""
+    out = m.run([LOAD, 'ecatest n:\\ >>ectest.log', *RELOAD[1:]], *options)
+    m.says(out, 'All right.', 'is unloaded'); m.memory(out)
+    want = bytearray(b'a' * 8000)
+    for t in range(12):
+        want[t * 600:t * 600 + 700] = bytes([98 + t]) * 700
+        want[t * 600 + 300:t * 600 + 320] = bytes([66 + t]) * 20
+        if t & 1:
+            want = want.ljust(8000 + t * 50, b'\0') + bytes([66 + t]) * 50
+    m.file('RACE.DAT', (b'r' * 10 + bytes(502) + b's' * 512) * 60)
+    m.file('API.DAT', bytes(want)); m.file('OTHER.DAT', b'x' * 3000)
+
+
+def api_no_cache(m):
+    """the same without a cache"""
+    api(m, '--no-cache')
+
+
+def commands(m):
+    """ECNET /W /H /R /E"""
+    out = m.run([LOAD, r'type n:\old.dat >nul', 'ecnet /w >>ectest.log', 'ecnet /h >>ectest.log', 'ecnet >>ectest.log', r'copy n:\old.dat c:\copy.bin >>ectest.log',
+                 'ecnet /r >>ectest.log', 'ecnet /e >>ectest.log', 'ecnet >>ectest.log', r'copy c:\copy.bin n:\new.dat >>ectest.log',
+                 'ecnet /h >>ectest.log', 'ecnet /u >>ectest.log', 'ecdtest /M >>ectest.log'])
+    m.says(out, 'Everything is on the server.', 'Hung up. ECNET /R calls again.', 'hung up\n', 'Connected.', 'The cache is empty.',
+           'Cache: 0 of', 'is unloaded')
+    m.file('NEW.DAT', OLD); m.memory(out)
+
+
+TESTS = [power_new, power_open, power_edit, power_conflict, power_done, conflict, full, dead, two, turns, api, api_no_cache, commands]
 failed = []
 
 

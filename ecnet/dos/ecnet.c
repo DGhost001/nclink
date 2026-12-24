@@ -105,7 +105,7 @@ static struct ecnet_info __far *resident(void)
 
 static int status(void)
 {
-    static const char *const link[] = { "not connected", "calling", "connected", "connection lost", "calling again", "calling again" };
+    static const char *const link[] = { "not connected", "calling", "connected", "connection lost", "calling again", "calling again", "hung up" };
     struct ecnet_info __far *i = resident();
 
     if (!i) {
@@ -117,9 +117,13 @@ static int status(void)
     put("  ");
     put_far(i->address);
     put("  ");
-    put(link[i->link <= 5 ? i->link : 0]);
+    put(link[i->link <= 6 ? i->link : 0]);
     put("\r\nOpen files: ");
     put_number(i->files);
+    if (i->dirty) {
+        put(", with changes that are not sent: ");
+        put_number(i->dirty);
+    }
     if (i->waiting) {
         put(", closed but not completely sent: ");
         put_number(i->waiting);
@@ -213,6 +217,50 @@ static int unload(int force)
     return r.cf ? 1 : 0;
 }
 
+static byte ask_it(byte function, word bx)
+{
+    r.ax = EC_API << 8 | function;
+    r.bx = bx;
+    multiplex(&r);
+    return (byte) r.ax;
+}
+
+/* /W /E /H /R */
+static int command(byte what, int force)
+{
+    struct ecnet_info __far *i = resident();
+    byte                     n;
+
+    if (!i) {
+        put("ECNET is not loaded.\r\n");
+        return 1;
+    }
+    switch (what) {
+    case 'W':
+        for (n = ask_it(EC_FLUSH, EC_ALL); n == EC_DIRTY && !esc(); n = ask_it(EC_STATE, EC_ALL))
+            ;
+        put(n == EC_CLEAN ? "Everything is on the server.\r\n" : n == EC_DIRTY ? "Not everything has been sent yet.\r\n"
+            : n == EC_OFFLINE ? "Not everything has been sent, and there is no connection.\r\n"
+                              : "The server does not take the changes to an open file.\r\n");
+        return n != EC_CLEAN;
+    case 'E':
+        ask_it(EC_DISCARD, 0);
+        put(r.cx ? "The cache is empty, but for files that are open or not sent.\r\n" : "The cache is empty.\r\n");
+        return 0;
+    case 'H':
+        n = ask_it(EC_HANGUP, force);
+        put(!n ? "Hung up. ECNET /R calls again.\r\n" : n == EC_NOT_OPEN ? "Files are open on the network drive. /H /F hangs up all the same.\r\n"
+            : "Files that were not sent yet would be lost. /H /F hangs up all the same.\r\n");
+        return n != 0;
+    }
+    ask_it(EC_CONNECT, 0);
+    do
+        resident();
+    while (i->link != EC_CONNECTED && i->link != EC_NOLINE && !esc());
+    put(i->link == EC_CONNECTED ? "Connected.\r\n" : i->link == EC_NOLINE ? "No connection.\r\n" : "Still calling.\r\n");
+    return i->link != EC_CONNECTED;
+}
+
 /* ---- loading */
 static int fail(const char *why)
 {
@@ -260,6 +308,7 @@ static const char *hello(void)
 static int load(int wanted)
 {
     byte __far    *list, __far *cds, __far *sda;
+    byte __far * __far *sfts;
     const char    *problem;
     word           t, i;
     int            n, d;
@@ -277,6 +326,7 @@ static int load(int wanted)
     call(0x5200);
     list = MK_FP(r.es, r.bx);
     cds  = *(byte __far * __far *) (list + 0x16);
+    sfts = (byte __far * __far *) (list + 4);
     for (d = wanted >= 0 ? wanted : 2;; d++) {
         if (d >= list[0x21])
             return fail("No drive letter is free; LASTDRIVE in CONFIG.SYS makes more.");
@@ -337,7 +387,7 @@ static int load(int wanted)
     info.divisor = divisor;
     info.flow    = ask_flow;
     info.cache   = cache_on;
-    redir_init(d, sda, cds);
+    redir_init(d, sda, cds, sfts);
     link_address = info.address;        /* from now on it calls again by itself */
     put("Drive ");
     put_drive(d);
@@ -395,7 +445,9 @@ static int usage(void)
         "ECNET                                                      shows its state\r\n"
         "ECNET /U                                                   removes it\r\n"
         "ECNET /D [/Cfile]                                          deletes the cache file\r\n"
-        "/F: /U or /D also if files are not completely on the server\r\n"
+        "ECNET /W   waits until everything is on the server      ECNET /E   empties the cache\r\n"
+        "ECNET /H   hangs up                                    ECNET /R   calls again\r\n"
+        "/F: /U, /D or /H also if files are not completely on the server\r\n"
         "/C: the cache, 1 MB, otherwise C:\\ECNET.CAC; /C-: none.\r\n"
         "/N: do not look at CTS.  Baud: at most 19200, which is the default.\r\n");
     return 2;
@@ -426,6 +478,7 @@ int start_here(void)
             switch (upper(word_[1])) {
             case 'U': off = 1; break;
             case 'D': off = 2; break;
+            case 'W': case 'E': case 'H': case 'R': off = upper(word_[1]); break;
             case 'F': force = 1; break;
             case 'N': ask_flow = 0; break;
             case 'B':
@@ -468,6 +521,8 @@ int start_here(void)
         put("\r\n");
         return 0;
     }
+    if (off > 2)
+        return address[0] ? usage() : command(off, force);
     if (off)
         return address[0] ? usage() : unload(force);
     if (address[0])

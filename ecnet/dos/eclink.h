@@ -130,6 +130,8 @@ extern struct request link_hello;       /* filled in and sent once by the loader
 extern byte           link_welcome[12]; /* its answer */
 extern char           link_password[32];
 extern volatile byte  link_hurry;       /* call now, if the line is dead */
+extern volatile byte  link_hold;        /* the user has hung up: only link_hurry dials again */
+void link_hangup(void);
 extern volatile byte  link_lost;        /* the server has forgotten the handles */
 int  link_cancel(struct request *r);    /* only while the line is dead; 0 = it is not */
 

@@ -61,6 +61,7 @@ static byte          drive;     /* 0 = A */
 static byte __far   *sda;
 static word          dos_ds;
 static byte __far   *cds;
+static byte __far * __far *sfts; /* DOS's open files */
 extern word          allowed;   /* ecres.asm */
 extern dword __based(__segname("_CODE")) old2f;
 extern dword __based(__segname("_CODE")) old08, __based(__segname("_CODE")) old13, __based(__segname("_CODE")) old28;
@@ -1210,33 +1211,52 @@ static word do_space(void)
 static word our_segment(void);
 #pragma aux our_segment = "mov ax,cs" value [ax];
 
-static byte unload(byte force)
+/* 0 or EC_NOT_...: may we go away, or hang up? */
+static byte busy(byte force)
 {
-    const word    seg = our_segment();
     struct ofile *f;
-    word          t;
-    byte          open = 0;
 
-    for (t = 0; t < 5; t++) {
-        static const byte ours[5] = { 0x08, 0x0C, 0x13, 0x28, 0x2F };
-
-        if ((word) (VECTOR(ours[t]) >> 16) != seg)
-            return 1;
-    }
-    for (f = ofiles; f < ofiles + NOPEN; f++)
-        open |= f->state == F_OPEN;
-    if (open)
-        return 2;
+    if (!force)
+        for (f = ofiles; f < ofiles + NOPEN; f++)
+            if (f->state == F_OPEN)
+                return EC_NOT_OPEN;
     if (closings() && !force)
         for (f = ofiles; f < ofiles + NOPEN; f++)
-            if (f->state && (f->flags & (MODIFIED | CREATED)) && !(f->flags & SAVED))
-                return 3;               /* the others go on when ECNET is loaded again */
-    link_address = 0;                   /* no more calls */
+            if (f->state == F_CLOSING && (f->flags & (MODIFIED | CREATED)) && !(f->flags & SAVED))
+                return EC_NOT_SENT;         /* the others go on when there is a line, or ECNET is loaded again */
+    return 0;
+}
+
+static void bye(void)
+{
+    word t;
+
     if (link_state == LINK_UP) {
         call(BYE, 0, 0, 0);
         for (t = ticks; (word) (ticks - t) < 5;)
             ;                           /* the last acknowledgement leaves */
     }
+}
+
+static byte unload(byte force)
+{
+    const word    seg = our_segment();
+    struct ofile *f;
+    word          t;
+
+    for (t = 0; t < 5; t++) {
+        static const byte ours[5] = { 0x08, 0x0C, 0x13, 0x28, 0x2F };
+
+        if ((word) (VECTOR(ours[t]) >> 16) != seg)
+            return EC_NOT_LAST;
+    }
+    for (f = ofiles; f < ofiles + NOPEN; f++)
+        if (f->state == F_OPEN)
+            return EC_NOT_OPEN;         /* /F or not */
+    if ((t = busy(force)) != 0)
+        return (byte) t;
+    link_address = 0;                   /* no more calls */
+    bye();
     cache_flush();
     link_stop();
     *(word __far *) (cds + 0x43) = 0;   /* no such drive */
@@ -1250,6 +1270,74 @@ static byte unload(byte force)
     return 0;
 }
 
+/* the open file of a handle of the program that is running */
+static struct ofile *by_handle(word handle)
+{
+    byte __far       *p = MK_FP(*(word __far *) (sda + SDA_PROCESS), 0);
+    struct sft __far *t;
+    word              n;
+
+    if (handle >= *(word __far *) (p + 0x32) || (n = (*(byte __far * __far *) (p + 0x34))[handle]) == 0xFF)
+        return 0;
+    for (p = *sfts; FP_OFF(p) != 0xFFFF; p = *(byte __far * __far *) p) {
+        if (n < *(word __far *) (p + 4)) {
+            t = (struct sft __far *) (p + 6 + n * 0x35);        /* the struct has not all of it */
+            if (!t->refs || !(t->info & 0x8000) || (t->info & 0x3F) != drive || !t->number || t->number > NOPEN)
+                return 0;
+            return ofiles + t->number - 1;
+        }
+        n -= *(word __far *) (p + 4);
+    }
+    return 0;
+}
+
+#define UNSENT(f) ((f)->state && ((f)->flags & (MODIFIED | CREATED | SETTIME)))
+
+/* EC_CLEAN ... for one file or, with 0, for all */
+static byte sent_state(const struct ofile *only)
+{
+    const struct ofile *f;
+    byte                r = EC_CLEAN, e;
+
+    for (f = ofiles; f < ofiles + NOPEN; f++) {
+        if (!f->state || (only && f != only))
+            continue;
+        e = f->error ? f->error : f->refused;
+        if (e) {
+            regs.cx = e == E_CONFLICT ? E_DENIED : e;
+            return EC_ERROR;
+        }
+        if (UNSENT(f))
+            r = link_state == LINK_UP ? EC_DIRTY : EC_OFFLINE;
+    }
+    return r;
+}
+
+static byte flush(byte function)
+{
+    struct ofile *only = 0, *f;
+
+    if (regs.bx != EC_ALL && ((only = by_handle(regs.bx)) == 0 || only->state != F_OPEN))
+        return EC_HANDLE;
+    if (function != EC_STATE)
+        for (f = ofiles; f < ofiles + NOPEN; f++)
+            if (f->state == F_OPEN && (!only || f == only) && UNSENT(f) && !f->error && !f->want) {
+                f->refused = 0;
+                f->want    = W_COMMIT;
+                work_left  = 1;
+            }
+    if (function == EC_FLUSH)
+        work();
+    if (function == EC_WAIT) {
+        for (f = ofiles; f < ofiles + NOPEN; f++)
+            while (f->state == F_OPEN && (!only || f == only) && f->want && online())
+                work();
+        if (!only)
+            closings();
+    }
+    return sent_state(only);
+}
+
 static byte api(void)
 {
     byte function = (byte) regs.ax, r;
@@ -1257,12 +1345,13 @@ static byte api(void)
     struct ofile *f;
 
     if (function == EC_INFO) {
-        info.link     = link_state;
-        info.files    = info.waiting = 0;
+        info.link     = link_state == LINK_UP ? LINK_UP : link_hurry ? EC_REDIAL : link_hold ? EC_HUNGUP : link_state;
+        info.files    = info.waiting = info.dirty = 0;
         for (f = ofiles; f < ofiles + NOPEN; f++)
-            if (f->state == F_OPEN)
+            if (f->state == F_OPEN) {
                 info.files++;
-            else if (f->state && (f->flags & (MODIFIED | CREATED | SETTIME)))
+                info.dirty += UNSENT(f) != 0;
+            } else if (UNSENT(f))
                 info.waiting++;
         info.unsent    = cache_unsent;
         info.failed    = sent.failed;
@@ -1288,6 +1377,29 @@ static byte api(void)
     } else if (function == EC_UNLOAD) {
         r = unload((byte) regs.bx);
         regs.es = psp;
+    } else if (function == EC_STATE || function == EC_FLUSH || function == EC_WAIT)
+        r = flush(function);
+    else if (function == EC_DISCARD) {
+        whole_f = NOFILE;
+        regs.cx = r = 0;
+        if (cache_on) {
+            cache_empty();
+            for (n = 0; n < PAGES; n++)
+                regs.cx += pg_file[n] != 0;
+        }
+    } else if (function == EC_HANGUP) {
+        r = busy((byte) regs.bx);
+        if (!r) {
+            for (f = ofiles; f < ofiles + NOPEN && !f->state; f++)
+                ;
+            if (f == ofiles + NOPEN)
+                bye();                  /* else the server keeps the handles for two minutes */
+            link_hangup();
+        }
+    } else if (function == EC_CONNECT) {
+        r = 0;
+        if (link_state != LINK_UP && (link_hold || link_state == LINK_DEAD))
+            link_hurry = 1;
     } else
         return 0;
     regs.ax = (regs.ax & 0xFF00) | r;
@@ -1297,8 +1409,12 @@ static byte api(void)
 static word operation(byte function, const byte __far *name)
 {
     struct sft __far *f = MK_FP(regs.es, regs.di);
+    struct ofile     *o;
     dword             to;
 
+    if ((function == 0x06 && f->refs <= 1 || function == 0x07 || function >= 0x09 && function <= 0x0B)
+        && (o = this_file()) != 0 && settled(o))
+        return DEAD;
     switch (function) {
     case 0x01: return change_path(RMDIR, 0, name);
     case 0x03: return change_path(MKDIR, 0, name);
@@ -1392,14 +1508,15 @@ int __cdecl redir(void)
 }
 
 /* called by the loader when all is ready: switches the drive on */
-void redir_init(byte number, byte __far *area, byte __far *entry)
+void redir_init(byte number, byte __far *area, byte __far *entry, byte __far * __far *files)
 {
     drive        = number;
     sda          = area;
     dos_ds       = FP_SEG(area);
     cds          = entry;
+    sfts         = files;
     allowed      = FP_OFF(area) + SDA_ALLOWED;
-    info.version = 2;
+    info.version = 3;
     info.drive   = number;
     link_changed = changed;
 

@@ -5,7 +5,8 @@ A network drive for DOS over a serial line and a modem that dials IP addresses
 [86Box](https://86box.net)), made for the Robotron EC 1834 at 19200 baud.
 
 So far: the server, a test client, and for DOS a drive with a local cache that can be read and
-written and dials again by itself. An interface for other programs does not exist yet.
+written and dials again by itself. Other
+programs can ask it what is still to be sent.
 
 | File | |
 | --- | --- |
@@ -47,11 +48,16 @@ ECNET 192.168.1.10:1834 [/Ppassword]       dials and adds the next free drive le
 ECNET N: 192.168.1.10:1834                 the same with a chosen letter
 ECNET                                      shows the state
 ECNET /U                                   sends what is left, hangs up and removes the drive
-ECNET /D                                   deletes the cache file
+ECNET /W                                   waits until everything is on the server; Esc stops waiting
+ECNET /H                                   hangs up; the drive stays, with what is in the cache
+ECNET /R                                   calls again
+ECNET /E                                   empties the cache, but for open and unsent files
+ECNET /D                                   deletes the cache file, when ECNET is not loaded
 ```
 
 `/B9600` sets another speed, `/N` is for a cable without CTS, `/CD:\MY.CAC` puts the cache
-elsewhere, `/C-` does without. With `/F`, `/U` and `/D` also work if files are not completely on the server.
+elsewhere, `/C-` does without. With `/F`, `/U`, `/D` and `/H` also work if files are not completely on the server, `/H` also if
+files are open. The errorlevel is 0 if all is well: `ECNET` connected, `/W` everything sent.
 The drive takes 48 KB of memory, 37 KB without cache, and needs DOS or DCP 3.10 to 3.31 and a
 `LASTDRIVE` in CONFIG.SYS that has room for the letter. Only DCP 3.30 has been tested.
 
@@ -77,6 +83,29 @@ The drive takes 48 KB of memory, 37 KB without cache, and needs DOS or DCP 3.10 
   opened again and sent once more. Files with locks get an error, because others may
   have changed them.
 - Without a cache an open file does not survive that either.
+
+### For other programs
+
+`dos/ecnet.h` describes the interface, `dos/ecatest.c` shows its use. INT 2Fh with AH = ECh and
+AL = the function; AL returns the result.
+
+| AL | | |
+| --- | --- | --- |
+| 00 | info | AL = FFh, BX = 4345h, ES:DI = state of the line, open and unsent files, numbers |
+| 12 | state | is it on the server? |
+| 13 | flush | sends it in the background |
+| 14 | wait | sends it and waits |
+| 15 | empty the cache | CX = pages that had to stay |
+| 16 | hang up | BX = 1: also with open files. AL = 0 done, 2 files are open, 3 data would be lost |
+| 17 | dial | does not wait |
+
+12 to 14 take a DOS handle of the calling program in BX, or FFFFh for all files. They return
+AL = 0 it is on the server's disk, 1 not yet, 2 not yet and there is no line, 3 the server does not take
+it (CX = DOS error), 4 no open file on this drive. Flushing makes the changes so far visible to others,
+as INT 21h/68h does; with FFFFh also those of other programs. Unlike DOS functions, none of these asks
+"Abort, Retry, Fail". Call all but 00 and 12 only when DOS could be called.
+
+If files are open when the line is hung up, the server keeps them for two minutes.
 
 ### The cache
 
@@ -111,7 +140,8 @@ switching the computer off.
 | `ecdtest.c` | `ECDTEST N: C:\REF`: compares the drive with a copy of the served folder |
 | `ecwtest.c` | `ECWTEST N:\W C:\W`: writes, renames, locks... on the drive and on a local one and compares |
 | `emutest.py` | runs these in the emulated EC 1834, also with a bad or slow line |
-| `emuwrite.py` | what becomes of files when the power, the line or the server's disk fails, or others change them |
+| `ecatest.c` | `ECATEST N:\`: the interface for programs; `ECATEST N:\ A` and `B` on two computers |
+| `emuwrite.py` | what becomes of files when the power, the line or the server's disk fails, or others change them; `ECATEST` |
 | `emucache.py` | looks for wrong data from the cache: files changed meanwhile, power failure |
 
 **ASKORG must not be loaded**: the program works with the ASK itself, and only with

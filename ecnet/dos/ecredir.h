@@ -28,6 +28,6 @@ extern word              psp;
 #ifdef INIT
 #define redir_init g_redir_init
 #endif
-void GATE redir_init(byte drive, byte __far *sda, byte __far *cds);
+void GATE redir_init(byte drive, byte __far *sda, byte __far *cds, byte __far * __far *sfts);
 
 #endif

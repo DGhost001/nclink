@@ -63,7 +63,7 @@ const char      *link_address;
 struct request   link_hello;
 byte             link_welcome[12];
 char             link_password[32];
-volatile byte    link_hurry, link_lost;
+volatile byte    link_hurry, link_lost, link_hold;
 static byte      step, had_dcd;     /* of calling again */
 static word      since, rest, dcd_at;
 static dword     server;            /* its number; 0 = we have not been connected yet */
@@ -349,9 +349,9 @@ static void redial(void)
 
     switch (step) {
     case D_REST:
-        if (!link_hurry && time < rest)
+        if (!link_hurry && (link_hold || time < rest))
             return;
-        link_hurry = 0;
+        link_hurry = link_hold = 0;
         line_lost(D_QUIET);
         return;
     case D_QUIET:                       /* the escape sequence needs a second of silence */
@@ -367,6 +367,11 @@ static void redial(void)
     case D_HANGUP:
         if (time < 2 * TPS)
             return;
+        if (link_hold && !link_hurry) {
+            line_lost(D_REST);
+            return;
+        }
+        link_hurry = link_hold = 0;
         rx_flush();
         first = second = 0;
         puts_("ATDT");
@@ -384,6 +389,16 @@ static void redial(void)
     }
     since = ticks;
     step++;
+}
+
+void link_hangup(void)
+{
+    _disable();
+    link_hold  = 1;
+    link_hurry = 0;
+    if (FLOWS || link_state == LINK_CALL || (link_state == LINK_DIAL && step == D_DIAL))
+        line_lost(D_QUIET);
+    _enable();
 }
 
 /* The server has answered HELLO: the requests without an answer again, in their

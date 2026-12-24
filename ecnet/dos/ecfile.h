@@ -32,6 +32,7 @@ struct ofile {
     byte  error;                /* of a WRITE that was sent long ago */
     byte  flying;               /* WRITEs without an answer */
     byte  locks;
+    byte  refused;              /* error of the last COMMIT */
     word  handle;               /* the server's */
     dword id;                   /* its number of the file */
     dword size;                 /* as we see it */
@@ -103,7 +104,7 @@ void begin(struct ofile *e);    /* the first change */
 byte put_away(void);
 struct ofile *new_file(void);
 void release(struct ofile *e, word error);
-extern word close_error;
+word settled(struct ofile *e);  /* no COMMIT is under way: the file may be changed */
 void start_close(struct ofile *e);
 void committed(struct ofile *e, const byte *answer, byte conflict);
 extern dword serial;

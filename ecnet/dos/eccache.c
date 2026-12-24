@@ -285,6 +285,28 @@ void cache_forget(const char __far *path, word n)
     write_file();
 }
 
+void cache_empty(void)
+{
+    struct file_rec *r;
+    word             i;
+    byte             k, new;
+
+    for (i = 0; i < PAGES; i++)
+        if (pg_file[i] && !f_open[pg_file[i]])
+            free_slot(i);
+    for (i = 1; i <= FILES; i += 4) {
+        r = cache_record(i);
+        for (k = new = 0; k < 4; k++)
+            if (f_hash[i + k] && !f_open[i + k]) {
+                f_hash[i + k] = 0;
+                r[k].kind = 0;
+                new = 1;
+            }
+        if (new)
+            write_file();
+    }
+}
+
 /* a directory whose search goes on */
 int cache_by_tag(dword tag)
 {
