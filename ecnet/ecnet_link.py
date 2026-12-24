@@ -6,6 +6,7 @@ No I/O and no clock in here: feed() takes received bytes, poll() returns the
 bytes to send, and both are told the time.  The server, the test client and
 the simulated line in the tests all use the same code.
 """
+import binascii
 from collections import deque, namedtuple
 
 FEND, ESC, PLUS, IAC = 0xC0, 0xDB, 0x2B, 0xFF
@@ -24,25 +25,9 @@ Frame = namedtuple('Frame', 'type seq ack req flags data')
 Message = namedtuple('Message', 'type req flags data')
 
 
-def _crc_table():
-    out = []
-    for i in range(256):
-        c = i << 8
-        for _ in range(8):
-            c = (c << 1 ^ 0x1021 if c & 0x8000 else c << 1) & 0xFFFF
-        out.append(c)
-    return out
-
-
-CRC_TABLE = _crc_table()
-
-
 def crc16(data):
     """CRC-16/CCITT-FALSE, as in xfer3"""
-    c = 0xFFFF
-    for b in data:
-        c = (c << 8 & 0xFFFF) ^ CRC_TABLE[c >> 8 ^ b]
-    return c
+    return binascii.crc_hqx(data, 0xFFFF)
 
 
 def encode(f):

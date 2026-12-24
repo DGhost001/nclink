@@ -105,7 +105,6 @@ class Base(unittest.TestCase):
         s.root = tempfile.mkdtemp(prefix='ecnet-test-')
         s.addCleanup(shutil.rmtree, s.root)
         s.world = World(s.root)
-        s.addCleanup(s.world.server.tmp.cleanup)
 
     def client(s, n=1, **k):
         return Client(SimLine(s.world, **k), client=n)
@@ -525,12 +524,11 @@ class HostChangeTest(Base):
         c = s.client()
         h = c.open('F', 2).handle
 
-        def full(src, dst):
+        def full(src, dst, size):
             dst.write(src.read(1000))
             raise OSError(28, 'full')
-        with mock.patch('ecnetd.shutil.copyfileobj', full):
+        with mock.patch('ecnetd.shutil.copyfileobj', full), mock.patch('ecnetd.clone', lambda *a: False):
             s.error(E_FULL, c.write, h, 0, b'PC')
-        s.assertEqual(os.listdir(s.world.server.tmp.name), [])
         c.write(h, 0, b'PC')
         s.host('F', b'HOST')
         s.assertEqual(s.error(E_CONFLICT, c.close, h), b'F.C01')
@@ -538,7 +536,7 @@ class HostChangeTest(Base):
 
     def without_snapshot(s, change, code):
         """the old contents are needed and gone: an error, and nothing is made up"""
-        with mock.patch('ecnetd.SNAPSHOT_MAX', 5):
+        with mock.patch.multiple(ecnetd, SNAPSHOT_MAX=5, clone=lambda *a: False):
             s.host('F', b'0123456789')
             c = s.client()
             h = c.open('F', 2).handle
@@ -572,7 +570,7 @@ class HostChangeTest(Base):
 
     def test_without_snapshot_but_not_needed(s):
         """nothing of the old contents is left: all is as usual"""
-        with mock.patch('ecnetd.SNAPSHOT_MAX', 5):
+        with mock.patch.multiple(ecnetd, SNAPSHOT_MAX=5, clone=lambda *a: False):
             for old, cut in ((b'0123456789', True), (b'', False)):
                 s.host('F', old)
                 c = s.client()
@@ -583,12 +581,68 @@ class HostChangeTest(Base):
                 os.unlink(s.root + '/F')
                 c.close(h)
                 s.assertEqual(s.host('F'), b'new')
+            s.host('E', b'')
+            c = s.client()
+            h = c.open('E', 2).handle
+            c.write(h, 3, b'new'); s.host('E', b'HOST')
+            s.assertEqual(s.error(E_CONFLICT, c.close, h), b'E.C01')
+            s.assertEqual(s.host('E.C01'), b'\0\0\0new')
             c = s.client()
             s.host('F', b'0123456789')
             h = c.open('F', 1, REPLACE).handle
             c.write(h, 0, b'new'); s.host('F', b'HOST')
             s.assertEqual(s.error(E_CONFLICT, c.close, h), b'F.C01')
             s.assertEqual(s.host('F.C01'), b'new')
+
+    def test_changed_while_it_is_stored(s):
+        """the host is faster than COMMIT: the second attempt sees the conflict"""
+        for gone in (False, True):
+            s.host('F', b'one' * 1000)
+            c = s.client()
+            h = c.open('F', 2).handle
+            c.write(h, 700, b'PC')
+            real, n = s.world.server.build, []
+
+            def build(*a, **k):
+                out = real(*a, **k)
+                if not n:
+                    n.append(1)
+                    os.unlink(s.root + '/F')
+                    if not gone:
+                        with open(s.root + '/F', 'wb') as f:
+                            f.write(b'HOST')
+                return out
+            with mock.patch.object(s.world.server, 'build', build):
+                if gone:
+                    c.close(h)
+                else:
+                    s.assertEqual(s.error(E_CONFLICT, c.close, h), b'F.C01')
+                    s.assertEqual(s.host('F'), b'HOST')
+            want = bytearray(b'one' * 1000); want[700:702] = b'PC'
+            s.assertEqual(s.host('F' if gone else 'F.C01'), want)
+            s.assertFalse(s.leftovers())
+
+    def test_changed_without_a_trace(s):
+        """same size and time, so the kept MD5s are wrong: the file is read again"""
+        s.host('F', b'one' * 1000)
+        t = os.stat(s.root + '/F').st_mtime_ns
+        c = s.client()
+        h = c.open('F', 2).handle
+        with open(s.root + '/F', 'r+b') as f:
+            f.write(b'two' * 1000)
+        os.utime(s.root + '/F', ns=(t, t))
+        c.write(h, 0, b'PC'); c.close(h)
+        s.assertEqual(s.host('F'), b'PCo' + b'two' * 999)
+
+    def test_only_the_time(s):
+        """the MD5s are kept, and are right"""
+        s.host('F', b'one' * 1000)
+        c = s.client()
+        h = c.open('F', 2).handle
+        with mock.patch('ecnetd.pages_of', side_effect=AssertionError):
+            c.commit(h, when=(0x1234, 0x5678))
+        s.host('F', b'two!')
+        s.assertEqual(c.commit(h)[3], hashlib.md5(b'two!').digest())
 
     def test_closed_handle_leaves_nothing_pending(s):
         s.host('F', b'one')

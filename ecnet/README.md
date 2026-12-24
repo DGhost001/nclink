@@ -36,7 +36,7 @@ use it in your own network only.
 - Programs on the host do not know about DOS locks. If a file is changed on the host
   while a DOS program has it open and writes to it, both versions are kept: the
   DOS one as `NAME.C01`. That needs the old contents. If the server has no copy of them (files over
-  64 MB, or a change on the host just before the first write), the DOS program gets an error
+  64 MB, unless the file system can share contents as btrfs and XFS do; or a change on the host just before the first write), the DOS program gets an error
   instead and its changes are lost. A program that reads a file, closes it and writes it anew later
   overwrites changes made in between, as on any network drive.
 - Saving replaces the file, so hard links to it keep the old contents.
@@ -80,6 +80,8 @@ The drive takes 48 KB of memory, 37 KB without cache, and needs DOS or DCP 3.10 
   had still open when the power failed keeps its old contents.
 - If somebody else changed the file on the host in the meantime, that version stays and ours is
   stored beside it as `NAME.C01`. The program gets an error, and `ECNET` shows the name.
+  If the power failed or the server was started anew in between, nobody has the old contents any more:
+  then `NAME.C01` is the version of the host with the bytes that the DOS program had written.
 - DOS turns every error of "close" into 6 (invalid handle). INT 21h/59h has the real one.
 - After the server was started anew, or the line was dead for more than two minutes, open files are
   opened again and sent once more. Files with locks get an error, because others may

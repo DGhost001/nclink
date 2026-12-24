@@ -8,7 +8,7 @@
 The client dials in with a modem that takes an IP address as the number
 (Zimodem, 86Box's modem): ATDT address:1834.  See README.md and PROTOCOL.md.
 """
-import argparse, collections, errno, hashlib, hmac, os, random, re, select, shutil, signal, socket, stat, struct
+import argparse, collections, errno, fcntl, hashlib, hmac, os, random, re, select, shutil, signal, socket, stat, struct
 import sys, tempfile, threading, time
 from ecnet_link import Link, SYN, F_RETRY, F_ERROR
 from ecnet_proto import *
@@ -17,7 +17,10 @@ MAXDIRS = 500                               # directory searches kept per client
 SESSION_KEEP = 120.0             # seconds a session survives without its link
 IDLE_DROP = 180.0                # a link without any traffic is given up
 SCAN_EVERY = 1.0                 # look for changes to open files on the host
-SNAPSHOT_MAX = 64 << 20
+SNAPSHOT_MAX = 64 << 20          # larger files are only kept if the file system can share the contents
+DIGESTS_MAX = 8 << 20            # bytes of page MD5s that are kept, for 256 MB of files
+FICLONE = 0x40049409
+ALL = (1 << PAGE) - 1            # mask of a page of which all bytes were written
 ATTR_XATTR = 'user.ecnet.attr'
 A_RO, A_HIDDEN, A_SYSTEM, A_LABEL, A_DIR, A_ARCHIVE = 1, 2, 4, 8, 16, 32
 TEMP = '.ecnet-'
@@ -72,11 +75,11 @@ def dos_error(e):
 
 
 def digest_pages(chunks):
-    """(MD5 of the whole, [MD5 of each page]) of an iterable of whole pages"""
-    whole, pages = hashlib.md5(), []
+    """(MD5 of the whole, MD5s of the pages in one piece) of an iterable of whole pages"""
+    whole, pages = hashlib.md5(), bytearray()
     for c in chunks:
-        whole.update(c); pages.append(hashlib.md5(c).digest())
-    return whole.digest(), pages
+        whole.update(c); pages += hashlib.md5(c).digest()
+    return whole.digest(), bytes(pages)
 
 
 def pages_of(f):
@@ -85,6 +88,20 @@ def pages_of(f):
         if not c:
             return
         yield c
+
+
+def clone(src, dst):
+    """let dst share the contents of src on the disk; False if the file system cannot do that"""
+    try:
+        fcntl.ioctl(dst, FICLONE, src.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def copy(src, dst):
+    if not clone(src, dst):
+        shutil.copyfileobj(src, dst, 1 << 20)
 
 
 # --------------------------------------------------------------- the folder
@@ -101,27 +118,30 @@ class Volume:
         """{DOS name: host name}; long names get an alias that stays the same"""
         names = {n for n in os.listdir(d) if not n.startswith('.')}
         known = {dn: hn for dn, hn in s.aliases.get(d, {}).items() if hn in names}
-        out, rest = {}, []
+        out, rest = {}, {}                   # rest: only its keys, in this order
         for n in sorted(names):
             up = dos_upper(n)
             if is_83(n) and up not in out and known.get(up, n) == n:
                 out[up] = n
             else:
-                rest.append(n)
+                rest[n] = True
         for dn, hn in known.items():
             if hn in rest and dn not in out:
-                out[dn] = hn; rest.remove(hn)
+                out[dn] = hn; del rest[hn]
+        numbers = {}                         # start of the alias -> the first number that may be free
         for n in rest:
             stem, dot, ext = dos_upper(n).rpartition('.')
             if not dot:
                 stem, ext = ext, ''
             stem, ext = (''.join(filter(valid_char, x)) for x in (stem, ext))
-            for i in range(1, 100000):
+            stem, ext = (stem or 'FILE')[:6], ext[:3]
+            for i in range(numbers.get((stem, ext), 1), 100000):
                 tail = f'~{i}'
-                dn = (stem or 'FILE')[:8 - len(tail)] + tail + ('.' + ext[:3] if ext else '')
+                dn = stem[:8 - len(tail)] + tail + ('.' + ext if ext else '')
                 if dn not in out and dn not in known:
                     out[dn] = n
                     s.aliases.setdefault(d, {})[dn] = n
+                    numbers[stem, ext] = i + 1
                     break
         return out
 
@@ -234,6 +254,7 @@ class Node:
 class Handle:
     """An open file.  Writes are kept here until they are committed: whole
     512-byte pages with a mask of the bytes that were written."""
+    snapshot = None                          # open file with the contents before the first change
     def __init__(s, session, node, mode):
         s.session, s.node = session, node
         s.write = mode & 3 in (1, 2)
@@ -243,7 +264,9 @@ class Handle:
         s.clear()
 
     def clear(s):
-        s.pages = {}                         # page -> (data, mask)
+        if s.snapshot:
+            s.snapshot.close()
+        s.pages = {}                         # page -> [data, mask]; bit n is for byte n
         s.limit = None                       # contents of the host file count up to here
         s.newsize, s.dirty_end = None, 0
         s.modified, s.snapshot = False, None
@@ -258,9 +281,9 @@ class Handle:
         while i < len(data):
             page, at = divmod(off + i, PAGE)
             n = min(PAGE - at, len(data) - i)
-            buf, mask = s.pages.setdefault(page, (bytearray(PAGE), bytearray(PAGE)))
-            buf[at:at + n] = data[i:i + n]
-            mask[at:at + n] = b'\1' * n
+            kept = s.pages.setdefault(page, [bytearray(PAGE), 0])
+            kept[0][at:at + n] = data[i:i + n]
+            kept[1] |= (1 << n) - 1 << at
             i += n
         s.dirty_end = max(s.dirty_end, off + len(data))
         s.modified = True
@@ -273,7 +296,7 @@ class Handle:
                 if p * PAGE >= n:
                     del s.pages[p]
                 else:
-                    s.pages[p][1][n - p * PAGE:] = bytes(PAGE - (n - p * PAGE))
+                    s.pages[p][1] &= (1 << n - p * PAGE) - 1
         else:
             s.dirty_end = max(s.dirty_end, n)
         s.modified = True
@@ -283,20 +306,29 @@ class Handle:
         n = min(PAGE, s.size(base) - p * PAGE)
         if n <= 0:
             return b''
+        buf, mask = s.pages.get(p, (b'', 0))
+        if mask == ALL:
+            return bytes(buf[:n])
         limit = base if s.limit is None else min(base, s.limit)
         data = b''
         if f and p * PAGE < limit:
             f.seek(p * PAGE)
             data = f.read(min(PAGE, limit - p * PAGE))
-        data = data.ljust(n, b'\0')
-        if p in s.pages:
-            buf, mask = s.pages[p]
-            data = bytes(b if m else d for d, b, m in zip(data, buf, mask))
-        return data[:n]
+        data = bytearray(data.ljust(n, b'\0'))
+        at = 0
+        while mask:                          # one run of written bytes after the other
+            skip = (mask & -mask).bit_length() - 1
+            at += skip; mask >>= skip
+            run = (~mask & mask + 1).bit_length() - 1
+            data[at:at + run] = buf[at:at + run]
+            at += run; mask >>= run
+        return bytes(data[:n])
 
-    def view(s, f, base):
-        for p in range((s.size(base) + PAGE - 1) // PAGE):
-            yield s.page(f, p, base)
+    def old(s):
+        """the snapshot, to be closed after use"""
+        f = open(os.dup(s.snapshot.fileno()), 'rb')
+        f.seek(0)                            # the position is shared, too
+        return f
 
 
 class DirHandle:
@@ -326,14 +358,14 @@ class Session:
 
 
 class Server:
-    def __init__(s, root, label='ECNET', password='', log=lambda m: None, clock=time.monotonic):
+    def __init__(s, root, label='ECNET', password='', log=None, clock=time.monotonic):
         s.vol = Volume(root, label)
-        s.password, s.log, s.clock = password, log, clock
+        s.password, s.clock = password, clock
+        s.verbose, s.log = log is not None, log or (lambda m: None)
         s.nodes, s.ids = {}, {}                  # path -> Node, file number -> path
         s.sessions = {}                          # (client, boot) -> Session
         s.digests = collections.OrderedDict()    # path -> (signature, whole, pages)
         s.scanned = 0.0
-        s.tmp = tempfile.TemporaryDirectory(prefix='ecnetd-')
 
     # ---- files
     def file_id(s, path):
@@ -366,8 +398,9 @@ class Server:
     def keep_digest(s, path, sig, whole, pages):
         s.digests[path] = (sig, whole, pages)
         s.digests.move_to_end(path)
-        while len(s.digests) > 256:
-            s.digests.popitem(last=False)
+        size = sum(len(d[2]) for d in s.digests.values())
+        while len(s.digests) > 256 or size > DIGESTS_MAX and len(s.digests) > 1:
+            size -= len(s.digests.popitem(last=False)[1][2])
 
     def refresh(s, node):
         """notice a change made on the host"""
@@ -414,8 +447,7 @@ class Server:
         node = h.node
         node.handles.remove(h)
         node.locks = [l for l in node.locks if l[0] is not h]
-        if h.snapshot:
-            os.unlink(h.snapshot)
+        h.clear()
         if h.created and not node.handles and signature(node.path) == node.sig and not node.size:
             try:
                 os.unlink(node.path)             # it never got any contents
@@ -431,17 +463,34 @@ class Server:
         node = h.node
         if h.snapshot or h.modified or h.limit == 0:
             return
-        h.lost = h.base_ext != node.ext or node.size > SNAPSHOT_MAX
+        h.lost = h.base_ext != node.ext
         if h.lost or not node.size:
             return
-        fd, tmp = tempfile.mkstemp(dir=s.tmp.name)
+        with open(node.path, 'rb') as src:
+            h.snapshot = s.keep(src, os.path.dirname(node.path))
+        h.lost = not h.snapshot
+
+    @staticmethod
+    def keep(src, folder):
+        """a file without a name that has the contents of src, or None if it is too large"""
         try:
-            with open(fd, 'wb') as dst, open(node.path, 'rb') as src:
-                shutil.copyfileobj(src, dst)
+            dst = tempfile.TemporaryFile(prefix=TEMP, dir=folder)
+        except OSError:
+            pass
+        else:
+            if clone(src, dst):
+                return dst
+            dst.close()
+        if os.fstat(src.fileno()).st_size > SNAPSHOT_MAX:
+            return None
+        dst = tempfile.TemporaryFile()
+        try:
+            shutil.copyfileobj(src, dst, 1 << 20)
+            dst.flush()
         except BaseException:
-            os.unlink(tmp)
+            dst.close()
             raise
-        h.snapshot = tmp                         # only now: it is complete
+        return dst
 
     def commit(s, h, mtime=None, client_base=None):
         """Put the handle's changes into the host file in one step.  Returns
@@ -450,28 +499,25 @@ class Server:
         s.refresh(node)
         if not h.modified:
             if mtime is not None and h.write and node.sig:
-                os.utime(node.path, (mtime, mtime))
-                s.own_change(h, node)
+                s.set_time(h, node, mtime)
             h.created = False
             return
-        exists = node.sig is not None
-        conflict = exists and h.base_ext != node.ext
-        if client_base is not None and exists and s.digest(node)[0] != client_base:
-            conflict = True
         lost = h.lost and h.limit != 0           # without the old contents there is no version of the client
-        if lost and not exists:
-            raise DosError(E_NOFILE)
-        base = node.path
-        if (conflict or not exists) and (h.snapshot or not exists):
-            base = h.snapshot
         folder = os.path.dirname(node.path)
-        tmp, whole, pages = s.build(h, base, folder)
+        while True:
+            exists = node.sig is not None
+            if lost and not exists:
+                raise DosError(E_NOFILE)
+            conflict = exists and (h.base_ext != node.ext
+                                   or client_base is not None and s.digest(node)[0] != client_base)
+            tmp, whole, pages = s.build(h, (conflict or not exists) and not lost, folder)
+            if conflict or signature(node.path) == node.sig:
+                break
+            os.unlink(tmp)                       # changed while we were building
+            s.refresh(node)
         try:
             if conflict and s.digest(node)[0] == whole:
                 conflict = False                 # both sides did the same
-            if exists and not conflict and signature(node.path) != node.sig:
-                s.refresh(node)                  # changed while we were building
-                conflict = True
             if exists:
                 st = os.stat(node.path)
                 os.chmod(tmp, stat.S_IMODE(st.st_mode))
@@ -487,8 +533,6 @@ class Server:
                 raise DosError(E_GENERAL)
             if conflict:
                 name = s.keep_both(node.path, tmp)
-                if h.snapshot:
-                    os.unlink(h.snapshot)
                 h.clear()
                 h.created = False
                 s.log(f'conflict: {node.path} was changed on both sides, {h.session.name}\'s version is {name}')
@@ -498,8 +542,6 @@ class Server:
             if os.path.exists(tmp):
                 os.unlink(tmp)
         s.sync_dir(folder)
-        if h.snapshot:
-            os.unlink(h.snapshot)
         h.clear()
         h.created = False
         s.own_change(h, node)
@@ -512,30 +554,57 @@ class Server:
             o.created = False
         s.invalidate(node, h.session)
 
-    def build(s, h, base, folder):
-        """write base with the changes of h to a temporary file, read it back"""
+    def set_time(s, h, node, mtime):
+        old, d = node.sig, s.digests.get(node.path)
+        same = signature(node.path) == old
+        os.utime(node.path, (mtime, mtime))
+        s.own_change(h, node)
+        if same and d and d[0] == old and node.sig and node.sig[:2] == old[:2]:
+            s.keep_digest(node.path, node.sig, *d[1:])   # the contents are the same
+
+    def build(s, h, own, folder, trust=True):
+        """Write the file with the changes of h to a temporary one and read it back.  They are
+        applied to what the client knew (own), or to the host file as it is now."""
+        node, known = h.node, None
+        if own:
+            f = h.snapshot and h.old()
+        else:
+            f = open(node.path, 'rb')
+            d = s.digests.get(node.path)
+            if trust and d and d[0] == node.sig:
+                known = d[2]
         fd, tmp = tempfile.mkstemp(prefix=TEMP, dir=folder)
         try:
-            with open(fd, 'w+b') as out:
-                f = open(base, 'rb') if base else None
-                try:
-                    size = os.fstat(f.fileno()).st_size if f else 0
-                    want = hashlib.md5()
-                    for c in h.view(f, size):
-                        want.update(c); out.write(c)
-                finally:
-                    if f:
-                        f.close()
+            with open(fd, 'w+b') as out, f or open(os.devnull, 'rb') as f:
+                base = os.fstat(f.fileno()).st_size
+                size = h.size(base)
+                kept = min(base, size) if h.limit is None else min(base, size, h.limit)
+                if kept:
+                    copy(f, out)
+                out.truncate(kept)               # what follows are zeros
+                out.truncate(size)
+                count = (size + PAGE - 1) // PAGE
+                first = kept // PAGE if known else 0
+                want = bytearray(known[:first * 16] if known else b'')
+                want += b''.join(hashlib.md5(h.page(f, p, base)).digest() for p in range(first, count))
+                for p in sorted(h.pages):
+                    c = h.page(f, p, base)
+                    out.seek(p * PAGE); out.write(c)
+                    want[p * 16:p * 16 + 16] = hashlib.md5(c).digest()
                 out.flush()
                 os.fsync(out.fileno())
                 out.seek(0)
                 whole, pages = digest_pages(pages_of(out))
-            if whole != want.digest():
+            if pages == want or not own and signature(node.path) != node.sig:
+                return tmp, whole, pages         # commit() notices the change
+            if not known:
                 raise DosError(E_GENERAL)
-            return tmp, whole, pages
         except BaseException:
             os.unlink(tmp)
             raise
+        os.unlink(tmp)                           # is it the copy, or was the file changed without a trace?
+        del s.digests[node.path]
+        return s.build(h, own, folder, trust=False)
 
     def keep_both(s, path, tmp):
         """store tmp beside path under a free name NAME.C01 ... and return that"""
@@ -682,7 +751,7 @@ class Server:
             if h.limit == 0:
                 return open(os.devnull, 'rb')
             raise DosError(E_NOFILE)
-        return open(h.snapshot if h.node.sig is None else h.node.path, 'rb')
+        return h.old() if h.node.sig is None else open(h.node.path, 'rb')
 
     def op_md5(s, ses, d):
         n, page, count = struct.unpack('<HIB', d)
@@ -690,11 +759,11 @@ class Server:
             raise DosError(E_PARAM)
         h = ses.handles.get(n)
         if isinstance(h, DirHandle):
-            return b''.join(digest_pages(h.data[p * PAGE:(p + 1) * PAGE] for p in range(page, page + count)
-                                         if p * PAGE < len(h.data))[1])
+            return digest_pages(h.data[p * PAGE:(p + 1) * PAGE] for p in range(page, page + count)
+                                if p * PAGE < len(h.data))[1]
         h = s.file(ses, n)
         if not h.modified:
-            return b''.join(s.digest(h.node)[1][page:page + count])
+            return s.digest(h.node)[1][page * 16:(page + count) * 16]
         with s.base(h) as f:
             size = os.fstat(f.fileno()).st_size
             return b''.join(hashlib.md5(c).digest() for p in range(page, page + count) for c in [h.page(f, p, size)] if c)
@@ -914,8 +983,9 @@ class Peer:
                 s.session.replies.move_to_end(m.req)
                 while len(s.session.replies) > 2 * MAXPENDING:
                     s.session.replies.popitem(last=False)
-            s.server.log(f'{s.name}: {NAMES.get(m.type, hex(m.type))} {show(m)} -> '
-                         + (f'error {data[0]:02X}h {data[1:].decode("cp437")}' if flags else f'{len(data)} bytes'))
+            if s.server.verbose:
+                s.server.log(f'{s.name}: {NAMES.get(m.type, hex(m.type))} {show(m)} -> '
+                             + (f'error {data[0]:02X}h {data[1:].decode("cp437")}' if flags else f'{len(data)} bytes'))
         s.link.send(type, m.req, data, flags)
         if m.type == HELLO and not flags:
             for id in s.session.pending:         # changes the client did not hear about
@@ -1068,7 +1138,7 @@ def main():
 
     def log(m):
         print(time.strftime('%H:%M:%S'), m, flush=True)
-    server = Server(a.folder, label, a.password, log if a.verbose else lambda m: None)
+    server = Server(a.folder, label, a.password, log if a.verbose else None)
     try:
         l = Listener(server, (host, port), log)
     except OSError as e:
@@ -1083,8 +1153,6 @@ def main():
             l.step()
     except KeyboardInterrupt:
         pass
-    finally:
-        server.tmp.cleanup()
 
 
 if __name__ == '__main__':

@@ -294,7 +294,8 @@ asked = []
 def serve(port):
     program = [HERE + '/../ecnetd.py']
     if a.no_snapshots:
-        program = ['-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); import ecnetd; ecnetd.SNAPSHOT_MAX = 0; ecnetd.main()',
+        program = ['-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); import ecnetd; '
+                   'ecnetd.SNAPSHOT_MAX = 0; ecnetd.clone = lambda *a: False; ecnetd.main()',
                    HERE + '/..']
     return subprocess.Popen([sys.executable, *program, '--listen', f'127.0.0.1:{port}', '-v', work + '/served']
                             + (['--password', 'secret'] if a.part == 4 else []),

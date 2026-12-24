@@ -110,7 +110,8 @@ puts it in place of the old one in one step. The answer means that this is done.
   MD5 given with flag 2, the host's version stays. The client's version is stored
   beside it as `NAME.C01` (to `.C99`) and the answer is error C0. After CLOSE the handle is gone.
 - The client's version needs the old contents of the file. The server keeps a copy of them from the
-  first change on, but not of files over 64 MB, nor if the host was faster than the first change. If the
+  first change on, but not of files over 64 MB
+  (unless the file system can share contents), nor if the host was faster than the first change. If the
   host then changed or deleted the file, nothing is stored, and the answer is error 1F (changed) or 02 (deleted).
 - After any other error the handle and its changes are still there: try again, or CLOSE with flag 4.
 
