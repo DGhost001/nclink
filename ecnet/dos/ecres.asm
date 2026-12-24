@@ -1,0 +1,267 @@
+; SPDX-License-Identifier: MIT
+; Copyright (c) 2026 Falk Ahlendorf
+;
+; ecres.asm - ECNET.EXE: its layout in memory, the INT 2Fh handler, the start.
+;
+; Memory: PSP | _TEXT | _DATA CONST _BSS | I_CONST I_DATA I_BSS | I_TEXT.  All from
+; _res_end on is only used while the program is loaded or run as a command.
+; Code in I_TEXT reaches _TEXT through far gates; all data is in DGROUP.
+        cpu 8086
+
+API     equ 0ECh                ; our function of INT 2Fh, also in ecnet.h
+RSTACK  equ 768
+ISTACK  equ 1024
+
+        segment _TEXT public align=1 class=CODE
+        segment _DATA public align=2 class=DATA
+        segment _BSS public align=2 class=BSS
+        segment I_CONST public align=16 class=I_DATA
+        segment I_BSS public align=2 class=I_BSS
+        segment I_TEXT public align=1 class=I_CODE
+        group DGROUP _DATA _BSS I_CONST I_BSS
+
+        global _small_code_, _int2f, _old2f, _rg, _res_end, _psp, _allowed
+        global _dos, _multiplex, _ignore
+        extern _redir, start_here_
+
+        segment I_CONST
+_res_end:
+
+        segment _BSS
+_rg:    resw 10                 ; struct regs in ecredir.c: ax bx cx dx si di es ds param cf
+_psp    resw 1
+_allowed resw 1                 ; DOS: what INT 24h may answer
+dos_ss  resw 1
+dos_sp  resw 1
+rbusy   resb 1
+        alignb 2
+        resb RSTACK
+rstktop:
+
+        segment _TEXT
+_small_code_:                   ; Watcom's libraries want it
+_old2f  dd 0
+header  dd -1                   ; a driver header for INT 24h: a block device
+        dw 0, 0, 0
+        db 1, 0, 0, 0, 0, 0, 0, 0
+
+; ---------------------------------------------------------------- INT 2Fh
+_int2f: cmp ah,11h
+        je .take
+        cmp ah,API
+        je .take
+        jmp far [cs:_old2f]
+.take:  push bp
+        mov bp,sp               ; +2 ip, +4 cs, +6 flags, +8 a parameter of some calls
+        push ds                 ; -2
+        push es                 ; -4
+        push di                 ; -6
+        push si                 ; -8
+        push dx                 ; -10
+        push cx                 ; -12
+        push bx                 ; -14
+        push ax                 ; -16
+        mov si,ds
+        mov ax,DGROUP
+        mov ds,ax
+        cmp byte [rbusy],0
+        jne .others
+        inc byte [rbusy]
+        mov [_rg+14],si
+        mov ax,[bp-16]
+        mov [_rg],ax
+        mov [_rg+2],bx
+        mov [_rg+4],cx
+        mov [_rg+6],dx
+        mov ax,[bp-8]
+        mov [_rg+8],ax
+        mov [_rg+10],di
+        mov [_rg+12],es
+        mov ax,[bp+8]
+        mov [_rg+16],ax
+        mov word [_rg+18],0
+        cld
+        cli
+        mov [dos_ss],ss
+        mov [dos_sp],sp
+        mov ax,ds
+        mov es,ax
+        mov ss,ax
+        mov sp,rstktop
+        sti
+        call _redir             ; 0 not for us, 1 done, 2 the line is dead
+        cli
+        mov ss,[dos_ss]
+        mov sp,[dos_sp]
+        sti
+        mov bp,sp
+        add bp,16
+        mov byte [rbusy],0
+        dec al
+        jz .done
+        dec al
+        jz .dead
+.others:
+        call .back
+        jmp far [cs:_old2f]
+
+.done:  mov ax,[_rg]
+        mov [bp-16],ax
+        mov ax,[_rg+2]
+        mov [bp-14],ax
+        mov ax,[_rg+4]
+        mov [bp-12],ax
+        mov ax,[_rg+6]
+        mov [bp-10],ax
+        mov ax,[_rg+10]
+        mov [bp-6],ax
+        mov ax,[_rg+12]
+        mov [bp-4],ax
+        mov al,[_rg+18]
+.flag:  and byte [bp+6],0FEh
+        or [bp+6],al
+        call .back
+        iret
+
+; "Not ready", asked by DOS itself with INT 24h.  We are on its stack, so ss is its data segment.
+.dead:  mov bx,[_allowed]
+        mov byte [ss:bx],18h    ; Retry and Fail
+        mov al,[_rg+16]         ; the drive, 0 = A; from _redir
+        mov ah,18h              ; reading, in DOS's own area
+        push ax
+        mov ax,1206h
+        mov di,2                ; not ready
+        mov si,header
+        mov bp,cs
+        int 2Fh                 ; does not return after Abort
+        pop bx
+        mov bp,sp
+        add bp,16
+        cmp al,1
+        jne .fail
+        call .back
+        jmp _int2f
+.fail:  mov word [bp-16],53h    ; failed by INT 24h
+        mov al,1
+        jmp .flag
+
+.back:  pop word [cs:ret_ip]
+        pop ax
+        pop bx
+        pop cx
+        pop dx
+        pop si
+        pop di
+        pop es
+        pop ds
+        pop bp
+        jmp [cs:ret_ip]
+ret_ip  dw 0
+
+; ---------------------------------------------------------------- gates
+; far calls from I_TEXT to near functions.  Not to be entered twice, which only
+; the program that is being loaded could do.
+%macro  gate 2
+        global %1
+        extern %2
+%1:     pop word [cs:gip]
+        pop word [cs:gcs]
+        call %2
+        push word [cs:gcs]
+        push word [cs:gip]
+        retf
+%endmacro
+        gate _g_ask_on, _ask_on
+        gate _g_ask_off, _ask_off
+        gate _g_ask_lines, _ask_lines
+        gate _g_ask_find_askorg, _ask_find_askorg
+        gate _g_rx_getc, _rx_getc
+        gate _g_rx_flush, _rx_flush
+        gate _g_tx_putc, _tx_putc
+        gate g_link_init_, link_init_
+        gate g_link_start_, link_start_
+        gate g_link_stop_, link_stop_
+        gate g_link_send_, link_send_
+        gate g_redir_init_, redir_init_
+gip     dw 0
+gcs     dw 0
+
+; ---------------------------------------------------------------- only while loading
+        segment I_BSS
+        resb ISTACK
+istktop:
+
+        segment I_TEXT
+..start:
+        mov ax,DGROUP
+        mov ds,ax
+        cli
+        mov ss,ax
+        mov sp,istktop
+        sti
+        mov [_psp],es
+        mov es,ax
+        cld
+        call start_here_
+        mov ah,4Ch
+        int 21h
+
+; void dos(struct dosregs *r);  INT 21h with ax bx cx dx si di ds es, cf behind them
+_dos:   mov al,21h
+        jmp short int_
+; void multiplex(struct dosregs *r);  INT 2Fh
+_multiplex:
+        mov al,2Fh
+int_:   push bp
+        mov bp,sp
+        push si
+        push di
+        push ds
+        push es
+        mov bx,[bp+4]
+        push bx
+        cmp al,21h
+        pushf                   ; which one
+        mov ax,[bx]
+        mov cx,[bx+4]
+        mov dx,[bx+6]
+        mov si,[bx+8]
+        mov di,[bx+10]
+        mov es,[bx+14]
+        push word [bx+12]
+        mov bx,[bx+2]
+        pop ds
+        popf
+        jne .mux
+        int 21h
+        jmp short .got
+.mux:   int 2Fh
+.got:   push ds
+        push bx
+        mov bx,DGROUP
+        mov ds,bx
+        mov bp,sp
+        mov bx,[bp+4]           ; the pointer pushed above
+        mov [bx],ax
+        mov [bx+4],cx
+        mov [bx+6],dx
+        mov [bx+8],si
+        mov [bx+10],di
+        mov [bx+14],es
+        pop ax
+        mov [bx+2],ax
+        pop ax
+        mov [bx+12],ax
+        sbb ax,ax               ; the moves have not changed the carry flag
+        mov [bx+16],ax
+        pop bx
+        pop es
+        pop ds
+        pop di
+        pop si
+        pop bp
+        ret
+
+; for INT 23h
+_ignore:
+        iret

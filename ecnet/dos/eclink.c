@@ -19,6 +19,8 @@
 #define RTO     (2 * TPS)
 #define RTO_MAX (8 * TPS)
 #define DEAD    (30 * TPS)
+#define QUIET   (60 * TPS)          /* PING if nothing was heard for so long, */
+#define WAITING (10 * TPS)          /* and with a request open, so that a lost line is noticed */
 #define TXROOM  (511 - 282)         /* the ring holds one more frame of any kind */
 
 struct head { byte type, seq, ack, req, flags; };
@@ -49,6 +51,9 @@ static struct request *queue[MAXPENDING];   /* not completely in the window yet 
 static byte  qfirst, qcount;
 static word  qpos;                  /* bytes of queue[qfirst] that are */
 static byte  number;
+
+static word  heard;
+static struct request ping;
 
 static byte  notes[MAXPENDING][6];  /* INVALIDATE to be answered */
 static byte  nfirst, ncount;
@@ -127,6 +132,7 @@ static void frame_in(void)
 {
     byte type = fbuf[0], behind;
 
+    heard = ticks;
     if (type == SYNACK) {
         if (link_state == LINK_CALL && fbuf[5] == 4 && *(dword *) (fbuf + 6) == nonce) {
             link_state = LINK_UP;
@@ -232,6 +238,23 @@ static int fill(void)
     return 1;
 }
 
+static void keep_alive(void)
+{
+    byte i;
+    word limit = QUIET;
+
+    if (ping.state == R_WAIT)
+        return;
+    for (i = 0; i < MAXPENDING; i++)
+        if (open_[i])
+            limit = WAITING;
+    if (ticks - heard < limit)
+        return;
+    heard     = ticks;              /* once in that time is enough */
+    ping.type = PING;
+    link_send(&ping);
+}
+
 /* called by ecask.asm, never twice at the same time */
 void __cdecl pump(void)
 {
@@ -255,6 +278,7 @@ void __cdecl pump(void)
         }
         return;
     }
+    keep_alive();
     if (una != next) {
         if (ticks - progress > DEAD) {
             link_state = LINK_DEAD;
@@ -309,6 +333,8 @@ void link_start(dword n)
     qpos   = 0;
     for (i = 0; i < MAXPENDING; i++)
         open_[i] = 0;
+    ping.state = R_IDLE;
+    heard      = ticks;
     link_state = LINK_CALL;
     ask_pump();
 }
@@ -318,14 +344,18 @@ void link_stop(void)
     link_state = LINK_OFF;
 }
 
+/* also called by keep_alive() in the interrupt part, hence all of it with interrupts off */
 int link_send(struct request *r)
 {
     byte i, k;
 
+    _disable();
     for (i = 0; i < MAXPENDING && open_[i]; i++)
         ;
-    if (i == MAXPENDING)
+    if (i == MAXPENDING) {
+        _enable();
         return 0;
+    }
     do {
         if (++number == 0)
             number = 1;
@@ -336,8 +366,7 @@ int link_send(struct request *r)
     r->error  = 0;
     r->got    = 0;
     r->state  = R_WAIT;
-    _disable();
-    open_[i] = r;
+    open_[i]  = r;
     queue[(qfirst + qcount) % MAXPENDING] = r;
     qcount++;
     _enable();

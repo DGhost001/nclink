@@ -10,6 +10,25 @@ typedef unsigned char  byte;
 typedef unsigned short word;
 typedef unsigned long  dword;
 
+/* The part of ECNET.EXE that is only there while loading (compiled with -dINIT)
+   lies in another segment and calls through the gates in ecres.asm. */
+#ifdef INIT
+#define GATE __far
+#define ask_on          g_ask_on
+#define ask_off         g_ask_off
+#define ask_lines       g_ask_lines
+#define ask_find_askorg g_ask_find_askorg
+#define rx_getc         g_rx_getc
+#define rx_flush        g_rx_flush
+#define tx_putc         g_tx_putc
+#define link_init       g_link_init
+#define link_start      g_link_start
+#define link_stop       g_link_stop
+#define link_send       g_link_send
+#else
+#define GATE
+#endif
+
 /* ---- ecask.asm: channel A of the ASK */
 #define L_CTS 1
 #define L_DSR 2
@@ -37,16 +56,16 @@ extern byte            crc_hi[256], crc_lo[256], stuff[256];
 #pragma aux crc_lo "_*"
 #pragma aux stuff "_*"
 
-void     __cdecl ask_on(unsigned divisor, int loop);
-void     __cdecl ask_off(void);
+void     GATE __cdecl ask_on(unsigned divisor, int loop);
+void     GATE __cdecl ask_off(void);
 void     __cdecl ask_kick(void);
 void     __cdecl ask_pump(void);    /* runs pump() now, not at the next interrupt */
-int      __cdecl ask_lines(void);
-int      __cdecl ask_find_askorg(void);
-int      __cdecl rx_getc(void);
-void     __cdecl rx_flush(void);
+int      GATE __cdecl ask_lines(void);
+int      GATE __cdecl ask_find_askorg(void);
+int      GATE __cdecl rx_getc(void);
+void     GATE __cdecl rx_flush(void);
 int      __cdecl rx_frame(void);
-void     __cdecl tx_putc(int c);
+void     GATE __cdecl tx_putc(int c);
 unsigned __cdecl tx_used(void);
 void     __cdecl tx_frame(void *head, const void __far *a, unsigned na, const void __far *b, unsigned nb);
 void     __cdecl far_copy(void __far *to, const void __far *from, unsigned n);
@@ -83,7 +102,7 @@ struct request {
 #define LINK_OFF  0                 /* the program talks to the modem itself */
 #define LINK_CALL 1                 /* SYN sent */
 #define LINK_UP   2
-#define LINK_DEAD 3                 /* no answer for 30 seconds */
+#define LINK_DEAD 3                 /* no acknowledgement for 30 seconds */
 extern volatile byte link_state;
 
 struct link_stat {
@@ -92,10 +111,10 @@ struct link_stat {
 };
 extern struct link_stat link_stat;
 
-void link_init(void);               /* once, before ask_on */
-void link_start(dword nonce);
-void link_stop(void);
-int  link_send(struct request *r);  /* 0 = 8 are open already */
+void GATE link_init(void);               /* once, before ask_on */
+void GATE link_start(dword nonce);
+void GATE link_stop(void);
+int GATE link_send(struct request *r);  /* 0 = 8 are open already */
 
 /* called by the interrupt part, must be short and without DOS */
 extern void (*link_changed)(dword id);

@@ -2,7 +2,6 @@
  * Copyright (c) 2026 Falk Ahlendorf
  *
  * ecmodem.c - ECNET for DOS: dialing with AT commands (Zimodem, 86Box) */
-#include <string.h>
 #include "eclink.h"
 
 #define TPS 18
@@ -17,6 +16,15 @@ void wait_ticks(word n)
 
     while ((word) (ticks - t) < n)
         ;
+}
+
+/* no C library here, see eclink.h about INIT */
+static int starts(const char *text, const char *with)
+{
+    while (*with)
+        if (*text++ != *with++)
+            return 0;
+    return 1;
 }
 
 static void send(const char *s)
@@ -55,7 +63,7 @@ static int wait_ok(word n)
     const word t = ticks;
 
     while ((word) (ticks - t) < n)
-        if (get_line(n - (ticks - t), 0) == 1 && !strcmp(line, "OK"))
+        if (get_line(n - (ticks - t), 0) == 1 && starts(line, "OK") && !line[2])
             return 1;
     return 0;
 }
@@ -104,12 +112,14 @@ int modem_dial(const char *address, unsigned seconds, int (*stop)(void))
             return M_BREAK;
         if (!r)
             break;
-        if (!strncmp(line, "AT", 2))
+        if (starts(line, "AT"))
             continue;               /* the echo */
-        strcpy(modem_text, line);
-        if (!strncmp(line, "CONNECT", 7))
+        i = 0;
+        while ((modem_text[i] = line[i]) != 0)
+            i++;
+        if (starts(line, "CONNECT"))
             return M_OK;
-        if (!strncmp(line, "NO ", 3) || !strncmp(line, "BUSY", 4) || !strncmp(line, "ERROR", 5))
+        if (starts(line, "NO ") || starts(line, "BUSY") || starts(line, "ERROR"))
             return M_FAILED;
     }
     return M_TIMEOUT;

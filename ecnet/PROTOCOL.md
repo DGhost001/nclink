@@ -77,7 +77,7 @@ terminator; the length of the message ends them.
   `action` 1 opens an existing file, 2 creates or empties, 3 only creates.
   `result` 1 opened, 2 emptied, 3 created. The MD5 is that of the whole file.
 - **OPENDIR** gives a directory as if it were a file of 32-byte DOS directory
-  entries, sorted, with the volume label in the root. The server keeps the 8
+  entries, sorted, with the volume label in the root. The server keeps the 500
   newest per client, so CLOSE is not necessary; error 6 means: open it again.
 - `id` stands for the same path also after a restart of the server. Two paths
   could share one, so cached pages are only valid if their MD5 is right.

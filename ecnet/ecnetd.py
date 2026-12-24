@@ -13,6 +13,7 @@ import sys, tempfile, time
 from ecnet_link import Link, SYN, F_RETRY, F_ERROR
 from ecnet_proto import *
 
+MAXDIRS = 500                               # directory searches kept per client
 SESSION_KEEP = 120.0             # seconds a session survives without its link
 IDLE_DROP = 180.0                # a link without any traffic is given up
 SCAN_EVERY = 1.0                 # look for changes to open files on the host
@@ -632,7 +633,7 @@ class Server:
         path = s.vol.find(d)
         data = s.vol.directory(path)
         old = [n for n, h in ses.handles.items() if isinstance(h, DirHandle)]
-        for n in old[:-7]:
+        for n in old[:1 - MAXDIRS]:
             del ses.handles[n]                   # DOS never closes a directory search
         return struct.pack('<HII16s', ses.add(DirHandle(data)), s.file_id(path), len(data),
                            hashlib.md5(data).digest())

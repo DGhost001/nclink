@@ -1,0 +1,6 @@
+system dos
+option quiet, map=ecnet.map, nodefaultlibs
+disable 1014
+order clname CODE clname DATA clname BSS clname I_DATA clname I_BSS clname I_CODE
+name ECNET.EXE
+file ecres.o, ecask.o, eclink.o, ecredir.o, ecnet.o, i_modem.o
