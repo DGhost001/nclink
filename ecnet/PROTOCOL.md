@@ -40,7 +40,8 @@ finds no `FF` to change. Anything before the first `C0`, such as `CONNECT 19200`
   repeats everything from `ack` on.
 - Without an acknowledgement the sender repeats after 2 s, then 4 s, then every
   8 s. After 30 s without progress the link is dead: hang up and dial again.
-- A message longer than 132 bytes is sent in consecutive frames, all but the last with MORE.
+- A message longer than 132 bytes is sent in consecutive frames, all but the last with MORE;
+  nothing else, not even an answer to INVALIDATE, goes between them.
 
 ## 3. Requests
 
@@ -60,13 +61,14 @@ terminator; the length of the message ends them.
 | 19 DISKSPACE | | sectors per cluster w, free clusters w, bytes per sector w, clusters w |
 | 20 OPEN | mode b, action b, attr b, path | handle w, result b, id d, attr b, time w, date w, size d, MD5 |
 | 21 OPENDIR | path | handle w, id d, size d, MD5 |
-| 22 READ | handle w, page d, count b (1–8) | the data, shorter at the end of the file |
+| 22 READ | handle w, page d, count b (1–8), [offset d, length d] | the data, shorter at the end of the file |
 | 23 MD5 | handle w, page d, count b (1–32) | 16 bytes for each page that exists |
 | 24 WRITE | handle w, offset d, data | |
 | 25 TRUNC | handle w, size d | |
 | 26 COMMIT | handle w, flags b, time w, date w, [MD5] | size d, time w, date w, MD5 |
 | 27 CLOSE | as COMMIT | as COMMIT; empty for directories and with flag 4 |
-| 28 LOCK, 29 UNLOCK | handle w, offset d, length d | |
+| 28 LOCK | handle w, offset d, length d | |
+| 29 UNLOCK | handle w, offset d, length d | as COMMIT |
 | 30 MKDIR, 31 RMDIR, 32 DELETE | path | |
 | 33 RENAME | old path, 00, new path | |
 | 34 SETATTR | attr b, path | |
@@ -75,12 +77,16 @@ Handles are 1 to FFFEh. (b = 1, w = 2, d = 4 bytes; MD5 = 16 bytes; types in hex
 
 - **OPEN** `mode` is the DOS open mode: access in bits 0–2, share mode in bits 4–6.
   `action` 1 opens an existing file, 2 creates or empties, 3 only creates.
-  `result` 1 opened, 2 emptied, 3 created. The MD5 is that of the whole file.
+  `result` 1 opened, 2 emptied, 3 created. The MD5 is that of the whole file. With result 2,
+  size and MD5 are those from before it was emptied.
+- **READ** also works on a file that is open for writing only, because the client needs
+  the rest of a page. With `offset` and `length` only these bytes must not be locked.
 - **OPENDIR** gives a directory as if it were a file of 32-byte DOS directory
   entries, sorted, with the volume label in the root. The server keeps the 500
   newest per client, so CLOSE is not necessary; error 6 means: open it again.
 - `id` stands for the same path also after a restart of the server. Two paths
   could share one, so cached pages are only valid if their MD5 is right.
+- **COMMIT** with flags 0 changes nothing if nothing was written, and tells the current state.
 - **COMMIT, CLOSE** flags: 1 = set time and date, 2 = the MD5 of the file the
   changes are based on follows, 4 = CLOSE without the changes.
 
@@ -110,7 +116,7 @@ puts it in place of the old one in one step. The answer means that this is done.
 The server applies the DOS share modes between all handles. Compatibility mode (0)
 means one writer or any number of readers, except that one client may open a
 file several times. LOCK fails at once if any part is locked. READ and WRITE of
-a range that another handle has locked fail with 21h. CLOSE removes the locks.
+a range that another handle has locked fail with 21h (the client may have the page already). CLOSE removes the locks.
 
 **40 INVALIDATE**, server to client: id d, serial w. The contents of a file that the
 client has open were changed by another client or on the host (noticed within about
@@ -126,6 +132,9 @@ is loaded. After a lost connection the server keeps handles, locks and changes f
 **120 s**. If the client dials again and HELLO has the same two numbers, `resumed` is
 1; the client repeats all requests without an answer, with their old numbers and RETRY. The
 server does not execute one again whose answer it has already sent.
+
+A `client` with a new `boot` ends its old session, unless that still has a connection: then
+it is another computer with a copy of the disk.
 
 With `resumed` 0, or a different `boot`, handles, locks and uncommitted changes are gone.
 The server drops a connection that was silent for 180 s; send PING when idle.

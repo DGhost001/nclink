@@ -47,6 +47,7 @@ W_TICK  equ 4
         segment _TEXT public align=1 class=CODE
 
         global _ask_on, _ask_off, _ask_kick, _ask_pump, _ask_lines, _ask_find_askorg
+        global _tx_flush
         global _rx_getc, _rx_flush, _rx_frame, _tx_putc, _tx_used, _tx_frame, _far_copy
         global _ask_stat, _ask_flow, _ticks, _fbuf, _crc_hi, _crc_lo, _stuff
         extern _pump
@@ -537,10 +538,12 @@ _rx_getc:
 .ret:   pop bx
         ret
 
-; void rx_flush(void);
+; void rx_flush(void);  rx_frame then begins anew, too
 _rx_flush:
         mov ax,[rxhead]
         mov [rxtail],ax
+        mov word [fpos],0
+        mov word [finside],0    ; and fesc
         jmp rtson
 
 ; RTS on again if there is enough room; keeps ax
@@ -702,6 +705,15 @@ _tx_putc:
         call _ask_kick
         pop bx
         pop bp
+        ret
+
+; void tx_flush(void);  forgets what was not sent yet
+_tx_flush:
+        pushf
+        cli
+        mov ax,[txtail]
+        mov [txhead],ax
+        popf
         ret
 
 ; unsigned tx_used(void);

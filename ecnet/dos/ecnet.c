@@ -9,6 +9,7 @@
 #include "eclink.h"
 #include "ecredir.h"
 #include "eccache.h"
+#include "ecfile.h"
 #include "ecinit.h"
 
 int start_here(void);               /* not main(): that would bring in the C library */
@@ -17,7 +18,9 @@ extern void __cdecl __interrupt __far ignore(void);
 
 struct dosregs r;
 static byte           is_on;    /* the ASK is ours */
-static char           address[64], password[32], cache_name[72] = "C:\\ECNET.CAC";
+#define q link_hello
+
+static char           address[64], cache_name[72] = "C:\\ECNET.CAC";
 static word           divisor = 6;     /* 115200 / speed */
 
 
@@ -102,7 +105,7 @@ static struct ecnet_info __far *resident(void)
 
 static int status(void)
 {
-    static const char *const link[] = { "not connected", "calling", "connected", "connection lost" };
+    static const char *const link[] = { "not connected", "calling", "connected", "connection lost", "calling again", "calling again" };
     struct ecnet_info __far *i = resident();
 
     if (!i) {
@@ -114,9 +117,29 @@ static int status(void)
     put("  ");
     put_far(i->address);
     put("  ");
-    put(link[i->link & 3]);
+    put(link[i->link <= 5 ? i->link : 0]);
     put("\r\nOpen files: ");
     put_number(i->files);
+    if (i->waiting) {
+        put(", closed but not completely sent: ");
+        put_number(i->waiting);
+    }
+    if (i->unsent) {
+        put(", pages to be sent: ");
+        put_number(i->unsent);
+    }
+    if (i->failed) {
+        put("\r\nFiles that could not be saved: ");
+        put_number(i->failed);
+    }
+    if (i->conflicts) {
+        put("\r\nStored beside a newer version on the server: ");
+        put_number(i->conflicts);
+    }
+    if (i->name[0]) {
+        put(", the last one: ");
+        put_far(i->name);
+    }
     put("\r\nFrames: ");
     put_number(i->sent);
     put(" sent, ");
@@ -156,7 +179,7 @@ static void hangup(void)
     is_on = 0;
 }
 
-static int unload(void)
+static int unload(int force)
 {
     struct ecnet_info __far *i = resident();
     word memory;
@@ -171,9 +194,11 @@ static int unload(void)
         return 1;
     }
     r.ax = EC_API << 8 | EC_UNLOAD;
+    r.bx = force;
     multiplex(&r);
     if ((byte) r.ax) {
         put((byte) r.ax == 2 ? "Files are open on the network drive.\r\n"
+            : (byte) r.ax == 3 ? "Without a connection, files that were not sent yet would be lost. ECNET /U /F does it anyway.\r\n"
                              : "Another program was loaded after ECNET. Remove that one first.\r\n");
         return 1;
     }
@@ -205,25 +230,23 @@ static int fail(const char *why)
     return 1;
 }
 
-static const char *hello(byte *answer)
+static const char *hello(void)
 {
-    static struct request q;
-    volatile word __far  *clock = MK_FP(0x40, 0x6C);
-    word                  n = 0;
+    volatile word __far *clock = MK_FP(0x40, 0x6C);
+    word                 n = 0;
 
-    while (password[n])
+    /* it stays in memory, to be sent again when the line was lost */
+    while (link_password[n])
         n++;
     q.type    = HELLO;
     q.head[0] = 1;
-    *(word *) (q.head + 1) = clock[0];          /* which computer; step 5 will need a lasting number */
-    *(word *) (q.head + 3) = clock[1] ^ 0x4345;
-    *(word *) (q.head + 5) = clock[0];
-    *(word *) (q.head + 7) = ticks;
+    *(dword *) (q.head + 1) = cache_client ? cache_client : (dword) (clock[1] ^ 0x4345) << 16 | clock[0];
+    *(dword *) (q.head + 5) = cache_client ? cache_boots : (dword) ticks << 16 | clock[0];
     q.nhead   = 9;
-    q.data    = password;
+    q.data    = link_password;
     q.ndata   = n;
-    q.answer  = answer;
-    q.max     = 32;
+    q.answer  = link_welcome;
+    q.max     = sizeof(link_welcome);
     link_send(&q);
     while (q.state != R_DONE)
         if (link_state != LINK_UP)
@@ -236,7 +259,6 @@ static const char *hello(byte *answer)
 
 static int load(int wanted)
 {
-    static byte    answer[32];
     byte __far    *list, __far *cds, __far *sda;
     const char    *problem;
     word           t, i;
@@ -296,11 +318,18 @@ static int load(int wanted)
         ;
     if (link_state != LINK_UP)
         return fail("The server does not answer.");
-    if ((problem = hello(answer)) != 0)
+    if ((problem = hello()) != 0)
         return fail(problem);
 
-    if (cache_on)
-        cache_load(*(dword *) (answer + 2));
+    if (cache_on && cache_foreign(*(dword *) (link_welcome + 2))) {
+        put("The cache has files that were not sent to another server yet. Loading without it.\r\n");
+        cache_on = 0;
+    }
+    if (cache_on) {
+        cache_load(*(dword *) (link_welcome + 2));
+        cache_recover();
+    }
+    serial = (cache_boots << 16) + 1;
 
     /* from here on nothing can go wrong */
     for (i = 0; (info.address[i] = address[i]) != 0; i++)
@@ -309,6 +338,7 @@ static int load(int wanted)
     info.flow    = ask_flow;
     info.cache   = cache_on;
     redir_init(d, sda, cds);
+    link_address = info.address;        /* from now on it calls again by itself */
     put("Drive ");
     put_drive(d);
     put(" is connected. ECNET /U removes it.\r\n");
@@ -365,6 +395,7 @@ static int usage(void)
         "ECNET                                                      shows its state\r\n"
         "ECNET /U                                                   removes it\r\n"
         "ECNET /D [/Cfile]                                          deletes the cache file\r\n"
+        "/F: /U or /D also if files are not completely on the server\r\n"
         "/C: the cache, 1 MB, otherwise C:\\ECNET.CAC; /C-: none.\r\n"
         "/N: do not look at CTS.  Baud: at most 19200, which is the default.\r\n");
     return 2;
@@ -374,7 +405,7 @@ int start_here(void)
 {
     const byte __far *tail = MK_FP(psp, 0x81);
     static char       word_[72];
-    byte              n = *(byte __far *) MK_FP(psp, 0x80), k, i, off = 0;
+    byte              n = *(byte __far *) MK_FP(psp, 0x80), k, i, off = 0, force = 0;
     int               drive = -1;
 
     r.ds = FP_SEG(ignore);
@@ -395,13 +426,14 @@ int start_here(void)
             switch (upper(word_[1])) {
             case 'U': off = 1; break;
             case 'D': off = 2; break;
+            case 'F': force = 1; break;
             case 'N': ask_flow = 0; break;
             case 'B':
                 if (!speed(word_ + 2))
                     return usage();
                 break;
             case 'P':
-                for (i = 0; i < sizeof(password) - 1 && (password[i] = word_[i + 2]) != 0; i++)
+                for (i = 0; i < sizeof(link_password) - 1 && (link_password[i] = word_[i + 2]) != 0; i++)
                     ;
                 break;
             case 'C':
@@ -432,12 +464,12 @@ int start_here(void)
         }
         put(cache_name);
         put(": ");
-        put(cache_delete(cache_name));
+        put(cache_delete(cache_name, force));
         put("\r\n");
         return 0;
     }
     if (off)
-        return address[0] ? usage() : unload();
+        return address[0] ? usage() : unload(force);
     if (address[0])
         return load(drive);
     return drive >= 0 ? usage() : status();

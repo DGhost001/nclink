@@ -4,7 +4,7 @@
  * ecredir.c - ECNET for DOS: the drive.  DOS 3.x hands all operations on a
  * network drive to INT 2Fh, AH = 11h (the "network redirector"); ecres.asm
  * calls redir() for them on our own stack.  We are inside DOS here and must
- * not call it.  So far read-only: everything that writes is refused.
+ * not call it.  What is written goes to ecwrite.c.
  *
  * What is read goes through the cache on the local disk (eccache.c).  Each
  * open asks the server, which answers with the MD5; if the line is dead, what
@@ -13,17 +13,10 @@
 #include <i86.h>
 #include "eclink.h"
 #include "ecredir.h"
-#include "eccache.h"
+#include "ecfile.h"
 
-#define DEAD  0xFF00            /* not an error code: the line is dead */
-#define NOT_REMOTE 0xFFFF       /* handle of something opened while the line was dead */
+#define NOT_REMOTE 0xFFFF       /* handle of a directory while the line is dead */
 #define AHEAD 2                 /* requests of 8 pages under way while reading */
-
-#define E_FUNCTION 0x01
-#define E_NOFILE   0x02
-#define E_NOPATH   0x03
-#define E_DENIED   0x05
-#define E_NOMORE   0x12
 
 #define A_VOLUME 0x08
 #define A_DIR    0x10
@@ -44,12 +37,10 @@ struct sft {                    /* an open file, as DOS 3.x has it */
     byte  attr;
     word  info;
     dword driver;
-    word  handle;               /* the server's; first cluster on a local drive */
+    word  number;               /* 1 + that in ofiles; first cluster on a local drive */
     word  time, date;
     dword size, pos;
-    dword id;                   /* the server's number of the file */
-    word  unused;
-    byte  cached;               /* number in the cache, 0 = not there */
+    byte  unused[7];
     byte  name[11];
     dword share;
     word  machine, process;     /* DOS sets them itself, but not for an FCB */
@@ -72,42 +63,40 @@ static word          dos_ds;
 static byte __far   *cds;
 extern word          allowed;   /* ecres.asm */
 extern dword __based(__segname("_CODE")) old2f;
-extern void __cdecl  int2f(void);
+extern dword __based(__segname("_CODE")) old08, __based(__segname("_CODE")) old13, __based(__segname("_CODE")) old28;
+extern void __cdecl  int2f(void), __cdecl int08(void), __cdecl int13(void), __cdecl int28(void);
 #pragma aux allowed "_*"
 #pragma aux old2f "_*"
+#pragma aux old08 "_*"
+#pragma aux old13 "_*"
+#pragma aux old28 "_*"
 
 extern struct regs regs;
 #pragma aux regs "_rg"
 
 struct ecnet_info info;
 
-static word          files;     /* open ones */
-static volatile word changes;   /* INVALIDATEs, counted by the interrupt part */
-#define CHANGED 8
-static volatile dword changed_id[CHANGED];  /* files that others changed while they are open here: */
-static volatile byte  nchanged;             /* their sizes may be old, and they bypass the cache */
-
+static byte           again;                /* the same call once more; the first try may have done a part */
 static struct request req, ahead[AHEAD];
-static byte           answer[40];
+static byte           head[10];             /* parameters of the next call() */
+static byte           sent_path[160];       /* what follows them */
+static byte           reply[40];
+static byte           answer[40];           /* the last one */
+static word           answer_length;
 static byte           space[8];             /* the last answer to DISKSPACE */
 
 /* where pages come from: an open file or a directory */
 struct source {
-    word  handle;
+    struct ofile *file;         /* 0 = a directory */
+    word  handle, key;
     int   f;                    /* in the cache, or NOFILE */
     dword size;                 /* only used with f */
+    byte  modified;             /* by us and not committed: the server's MD5s say nothing */
+    dword at;                   /* only these bytes are wanted: others may be locked */
+    word  length;
 };
 
-/* The last page that was only used in part, one for files and one for
-   directories, so that small steps do not cost a request each. */
-struct page {
-    word  handle;
-    int   f;
-    dword number;
-    word  len;
-    byte  data[PAGE];
-};
-static struct page file_page, dir_page;
+static struct page dir_page;
 
 /* MD5s of 32 pages */
 static struct {
@@ -121,58 +110,65 @@ static byte whole[16];
 static int  whole_f;
 static word whole_changes;
 
-static void changed(dword id)
+/* ---- requests */
+static byte equal(const byte __far *a, const byte *b, word n)
 {
-    byte i;
-
-    changes++;
-    file_page.handle = 0;
-    for (i = 0; i < nchanged && i < CHANGED; i++)
-        if (changed_id[i] == id)
-            return;
-    if (i < CHANGED)
-        changed_id[i] = id;
-    if (nchanged <= CHANGED)
-        nchanged++;             /* more than CHANGED: all of them */
+    while (n--)
+        if (*a++ != *b++)
+            return 0;
+    return 1;
 }
 
-static byte is_changed(dword id)
-{
-    byte i;
-
-    for (i = 0; i < nchanged; i++)
-        if (i == CHANGED || changed_id[i] == id)
-            return 1;
-    return 0;
-}
-
-/* ---- requests; all return 0, an error code or DEAD */
-static word start(struct request *r, byte type, byte nhead)
-{
-    r->type  = type;
-    r->nhead = nhead;
-    return link_state == LINK_UP && link_send(r) ? 0 : DEAD;
-}
-
-static word finish(struct request *r)
-{
-    while (r->state != R_DONE)
-        if (link_state != LINK_UP)
-            return DEAD;
-    return r->error;
-}
-
-/* the parameters are in req.head, the answer goes to answer[] */
+/* The parameters are in head[], the answer goes to answer[]; 0, an error code or DEAD.
+   If the line dies the request stays under way.  When it is wanted again it is not sent twice;
+   if not, what it has opened or locked is given back. */
 static word call(byte type, byte nhead, const byte __far *data, word ndata)
 {
-    word e;
+    word e, handle;
+    byte same = 0;
 
-    req.data   = data;
-    req.ndata  = ndata;
-    req.answer = answer;
-    req.max    = sizeof(answer);
-    e = start(&req, type, nhead);
-    return e ? e : finish(&req);
+    if (ndata > sizeof(sent_path))
+        return E_NOPATH;
+    if (req.state == R_WAIT) {
+        same = type == req.type && nhead == req.nhead && ndata == req.ndata && equal(head, req.head, nhead)
+               && equal(data, sent_path, ndata);
+        while (req.state != R_DONE)
+            if (!online())
+                return DEAD;
+        if (!same && !req.error && (req.type == OPEN || req.type == LOCK)) {
+            if (req.type == OPEN) {
+                handle = *(word *) reply;
+                *(word *) req.head = handle;
+                req.head[2] = 4;
+                req.type    = CLOSE;
+                req.nhead   = 7;
+            } else
+                req.type = UNLOCK;
+            req.ndata = 0;
+            link_send(&req);
+            while (req.state != R_DONE)
+                if (!online())
+                    return DEAD;
+        }
+    }
+    if (!same) {
+        far_copy(req.head, head, nhead);
+        far_copy(sent_path, data, ndata);
+        req.data   = sent_path;
+        req.ndata  = ndata;
+        req.answer = reply;
+        req.max    = sizeof(reply);
+        if (start(&req, type, nhead))
+            return DEAD;
+        while (req.state != R_DONE)
+            if (!online())
+                return DEAD;
+    }
+    e = req.error;
+    answer_length = req.got;
+    req.state = R_IDLE;
+    far_copy(answer, reply, sizeof(answer));
+    return e;
 }
 
 static word length(const byte __far *s)
@@ -193,14 +189,29 @@ static word call_path(byte type, byte nhead, const byte __far *name)
 #define ANSWER(type, at) (*(type *) (answer + (at)))
 
 /* ---- reading */
+/* the handle for a request; it may have changed while we were waiting for something */
+static word current(const struct source *from, word *handle)
+{
+    *handle = from->handle;
+    if (from->file) {
+        if (from->file->flags & STALE)
+            return online() ? E_GONE : DEAD;
+        *handle = from->file->handle;
+    }
+    return 0;
+}
+
 /* count pages from the given one to memory; *got = bytes that came, less at the end of the file */
-static word read_pages(word handle, dword number, byte __far *to, word count, word *got)
+static word read_pages(const struct source *from, dword number, byte __far *to, word count, word *got)
 {
     word e = 0, err, n;
-    byte first = 0, open = 0, short_ = 0;
+    byte first = 0, open = 0, short_ = 0, size = from->length ? 15 : 7;
     struct request *r;
+    word handle;
 
     *got = 0;
+    if ((e = current(from, &handle)) != 0)
+        return e;
     for (;;) {
         while (count && !e && !short_ && open < AHEAD) {
             r = &ahead[(first + open) % AHEAD];
@@ -208,10 +219,12 @@ static word read_pages(word handle, dword number, byte __far *to, word count, wo
             *(word *) r->head        = handle;
             *(dword *) (r->head + 2) = number;
             r->head[6] = n;
+            *(dword *) (r->head + 7)  = from->at;
+            *(dword *) (r->head + 11) = from->length;
             r->ndata   = 0;
             r->answer  = to;
             r->max     = n * PAGE;
-            if ((e = start(r, READ, 7)) != 0)
+            if ((e = start(r, READ, size)) != 0)
                 break;
             open++;
             number += n;
@@ -226,8 +239,11 @@ static word read_pages(word handle, dword number, byte __far *to, word count, wo
         err = finish(r);
         if (!e)
             e = err;
-        if (e == DEAD)
-            return e;                   /* nothing arrives any more */
+        if (e == DEAD) {
+            while (open--)              /* nothing may arrive in this memory later */
+                link_cancel(&ahead[first++ % AHEAD]);
+            return e;
+        }
         if (!e && !short_) {
             *got += r->got;
             short_ = r->got < r->max;
@@ -242,8 +258,12 @@ static byte sums_held(word handle, word group)
 }
 
 /* sends the request for the MD5s around this page if they are not there */
-static word sums_start(word handle, word page)
+static word sums_start(const struct source *from, word page)
 {
+    word handle;
+
+    if (current(from, &handle))
+        return DEAD;
     if (sums_held(handle, page >> 5))
         return 0;
     if (sums.r.state == R_WAIT && finish(&sums.r) == DEAD)
@@ -266,15 +286,15 @@ static word sums_start(word handle, word page)
 /* the MD5s of this page and the following ones in the same group of 32; 0 = not to be had */
 static const byte *sums_get(const struct source *from, word page, word count)
 {
-    if (from->size <= PAGE && whole_f == from->f && whole_changes == changes)
+    if (from->size <= PAGE && !from->modified && whole_f == from->f && whole_changes == changes)
         return whole;
-    if (sums_start(from->handle, page))
+    if (sums_start(from, page))
         return 0;
     if (finish(&sums.r)) {
         sums.handle = 0;
         return 0;
     }
-    if (!sums_held(from->handle, page >> 5) || ((page & 31) + count) * 16 > sums.r.got)
+    if (sums.changes != changes || sums.group != page >> 5 || ((page & 31) + count) * 16 > sums.r.got)
         return 0;
     return sums.md5[page & 31];
 }
@@ -287,7 +307,7 @@ static word settle(const struct source *from, word page)
     int         slot;
 
     while ((slot = cache_unsure(from->f, page)) >= 0) {
-        if (!(pg_old[slot >> 3] & (1 << (slot & 7))))
+        if (!cache_doubt(slot))
             return 0;
         md5 = sums_get(from, page, 1);
         if (!md5)
@@ -304,9 +324,9 @@ static word fetch(const struct source *from, dword number, byte __far *to, word 
     const byte *md5;
     word        e, i;
 
-    if (from->f && from->size > PAGE)
-        sums_start(from->handle, (word) number);    /* on its way together with the pages */
-    e = read_pages(from->handle, number, to, count, got);
+    if (from->f && from->size > PAGE && !from->modified)
+        sums_start(from, (word) number);    /* on its way together with the pages */
+    e = read_pages(from, number, to, count, got);
     if (e || !from->f)
         return e;
     if (count == 1)
@@ -315,6 +335,10 @@ static word fetch(const struct source *from, dword number, byte __far *to, word 
     count = (*got + PAGE - 1) / PAGE;
     if (!count || number * PAGE + *got > from->size || (*got & (PAGE - 1)) && number * PAGE + *got != from->size)
         return 0;                                   /* it is not what was opened */
+    if (from->modified) {
+        cache_store(from->f, (word) number, count, to, 0);
+        return 0;
+    }
     md5 = sums_get(from, (word) number, count);
     if (md5 && before == changes)
         cache_store(from->f, (word) number, count, to, md5);
@@ -326,10 +350,9 @@ static word get_page(struct page *p, const struct source *from, dword number)
     const word before = changes;
     word       e;
 
-    if (p->handle == from->handle && p->f == from->f && p->number == number)
+    if (p->key == from->key && p->number == number)
         return 0;
-    p->handle = 0;
-    p->f      = from->f;
+    p->key    = 0;
     p->number = number;
     if (from->f && number * PAGE >= from->size)
         p->len = 0;
@@ -342,7 +365,7 @@ static word get_page(struct page *p, const struct source *from, dword number)
             return e;
     }
     if (before == changes)
-        p->handle = from->handle;
+        p->key = from->key;
     return 0;
 }
 
@@ -369,23 +392,86 @@ static word get_pages(const struct source *from, dword number, byte __far *to, w
     return fetch(from, number, to, count, got);
 }
 
+/* the open file that this call is about */
+static struct ofile *this_file(void)
+{
+    const word n = ((struct sft __far *) MK_FP(regs.es, regs.di))->number;
+
+    return n && n <= NOPEN && ofiles[n - 1].state ? &ofiles[n - 1] : 0;
+}
+
+/* The start of reading and writing: the handle is good and we know the current state. */
+static word prepare(struct ofile *e, struct sft __far *t, struct source *from)
+{
+    static struct file_rec new;
+    word error;
+
+    if (e->error)
+        return e->error;
+    if ((error = others(e)) != 0)
+        return error;
+    collect();
+    if (e->flags & (CUT | FIXSIZE | FOREIGN))
+        if ((error = reach(e, W_SYNC)) != 0)
+            return error;
+    if ((e->flags & STALE) && (link_state == LINK_UP || !e->f || (e->flags & CHANGED)) && (error = ready(e)) != 0)
+        return error;
+    if ((e->flags & CHANGED) && !(e->flags & MODIFIED)) {
+        if (!file_page.hi && file_page.key == e - ofiles + 1)
+            file_page.key = 0;
+        e->flags &= ~CHANGED;
+        *(word *) head = e->handle;
+        head[2] = 0;
+        *(dword *) (head + 3) = 0;
+        if ((error = call(COMMIT, 7, 0, 0)) != 0) {
+            e->flags |= CHANGED;
+            return error;
+        }
+        e->size = ANSWER(dword, 0);
+        if (e->f) {
+            far_copy(&new, cache_record(e->f), sizeof(new));
+            new.size = e->size;
+            new.time = ANSWER(word, 4);
+            new.date = ANSWER(word, 6);
+            far_copy(new.md5, answer + 8, 16);
+            cache_update(e->f, &new);
+        }
+    }
+    t->size        = e->size;
+    from->file     = e;
+    from->key      = e - ofiles + 1;
+    from->f        = e->flags & FOREIGN ? NOFILE : e->f;
+    from->size     = e->size;
+    from->modified = (e->flags & MODIFIED) != 0;
+    from->length   = 0;
+    return 0;
+}
+
+static word make_room(void);
+
 static word do_read(void)
 {
-    struct sft __far *f = MK_FP(regs.es, regs.di);
+    struct sft __far *t = MK_FP(regs.es, regs.di);
     byte __far       *to = *(byte __far * __far *) (sda + SDA_DTA);
+    struct ofile     *f = this_file();
     struct source     from;
-    dword             pos = f->pos;
+    dword             pos = t->pos;
     word              left = regs.cx, off, n, e, want;
 
-    from.handle = f->handle;
-    from.f      = f->cached;
-    from.size   = f->size;
-    if (is_changed(f->id))
-        from.f = NOFILE;
-    else if (pos >= f->size)            /* what is beyond the end needs no request */
+    if (!f)
+        return E_HANDLE;
+    if ((e = prepare(f, t, &from)) != 0)
+        return e;
+    if (pos >= f->size)                 /* what is beyond the end needs no request */
         left = 0;
     else if (left > f->size - pos)
         left = (word) (f->size - pos);
+    from.at     = pos;
+    from.length = left;
+    if (left && file_page.hi && (file_page.key != from.key || file_page.number != pos >> 9
+                                 || file_page.number != (pos + left - 1) >> 9)
+        && (e = make_room()) != 0)
+        return e;
     while (left) {
         off = (word) pos & (PAGE - 1);
         if (off || left < PAGE) {
@@ -412,11 +498,215 @@ static word do_read(void)
         pos  += n;
         left -= n;
     }
-    regs.cx = (word) (pos - f->pos);
-    f->pos  = pos;
-    if (regs.cx && f->size < pos)
-        f->size = pos;                  /* it has grown */
+    regs.cx = (word) (pos - t->pos);
+    t->pos  = pos;
     return 0;
+}
+
+/* ---- writing */
+/* the page that is being changed goes to the cache, if need be after waiting for room */
+static word make_room(void)
+{
+    while (!put_away()) {
+        if (!online())
+            return DEAD;
+        work();
+    }
+    return 0;
+}
+
+static word set_size(struct ofile *f, dword size)
+{
+    word e;
+
+    if (size == f->size)
+        return 0;
+    if ((e = make_room()) != 0)
+        return e;
+    begin(f);
+    if (size < f->size) {
+        file_page.key = 0;
+        if (f->f)
+            cache_cut(f->f, size, file_page.data);
+        if (f->flags & CUT) {
+            if (size < f->cut)
+                f->cut = size;
+            f->flags |= FIXSIZE;
+        } else {
+            f->cut    = size;
+            f->flags |= CUT;
+        }
+        if (size < f->limit)
+            f->limit = size;
+    } else {
+        f->flags |= FIXSIZE;
+        if (file_page.key == f - ofiles + 1)
+            file_page.key = 0;
+    }
+    f->size = size;
+    return 0;
+}
+
+static word do_write(void)
+{
+    struct sft __far *t = MK_FP(regs.es, regs.di);
+    const byte __far *data = *(byte __far * __far *) (sda + SDA_DTA);
+    struct ofile     *f = this_file();
+    struct source     from;
+    dword             pos = t->pos, number;
+    word              left = regs.cx, off, n, e;
+    byte              i;
+
+    if (!f)
+        return E_HANDLE;
+    if (f->error == E_FULL) {           /* as a full local disk */
+        regs.cx = 0;
+        return 0;
+    }
+    if (!(f->mode & 3))
+        return E_DENIED;
+    if ((e = prepare(f, t, &from)) != 0)
+        return e;
+    t->info &= ~0x40;                   /* written to */
+    if (!left) {
+        e = set_size(f, pos);
+        t->size = f->size;
+        return e;
+    }
+    if (pos + left < pos || (f->f && (pos + left) >> 9 > 0xFFF0)) {
+        regs.cx = 0;
+        return 0;
+    }
+    begin(f);
+    if (pos > f->size && (e = set_size(f, pos)) != 0)
+        return e;                       /* there are zeros in between */
+    from.modified = 1;
+    while (left) {
+        off    = (word) pos & (PAGE - 1);
+        number = pos >> 9;
+        if (!off && left >= PAGE && f->f) {
+            if (file_page.hi && (file_page.key != from.key || file_page.number - number >= left >> 9)
+                && (e = make_room()) != 0)
+                return e;
+            file_page.key = file_page.hi = 0;       /* all of it is new */
+            n = cache_write(f->f, (word) number, left >> 9, data, f->serial) << 9;
+            if (!n) {
+                if (!cache_on)
+                    return E_GENERAL;
+                if (f->error)
+                    return f->error;
+                cache_tick();
+                work();
+                if (cache_unsent && !online())
+                    return DEAD;
+                continue;
+            }
+        } else {
+            n = PAGE - off;
+            if (n > left)
+                n = left;
+            if (file_page.key != from.key || file_page.number != number) {
+                if ((e = make_room()) != 0)
+                    return e;
+                if (number << 9 >= f->size || !off && pos + n >= f->size) {
+                    file_page.key    = from.key;    /* nothing of the old contents is needed */
+                    file_page.number = number;
+                    file_page.len    = 0;
+                    for (e = 0; e < PAGE; e++)
+                        file_page.data[e] = 0;
+                } else {
+                    from.size   = f->size;
+                    from.at     = pos;
+                    from.length = n;
+                    if ((e = get_page(&file_page, &from, number)) != 0)
+                        return e;
+                    for (e = file_page.len; e < PAGE; e++)
+                        file_page.data[e] = 0;
+                    file_page.key = from.key;
+                }
+            } else if (file_page.hi && (off > file_page.hi || off + n < file_page.lo)) {
+                if ((e = make_room()) != 0)         /* what lies between is not ours to send */
+                    return e;
+                if (file_page.key != from.key)
+                    continue;
+            }
+            far_copy(file_page.data + off, data, n);
+            if (!file_page.hi) {
+                file_page.lo = off;
+                file_page.hi = off + n;
+            } else {
+                if (off < file_page.lo)
+                    file_page.lo = off;
+                if (off + n > file_page.hi)
+                    file_page.hi = off + n;
+            }
+            if (off + n > file_page.len)
+                file_page.len = off + n;
+        }
+        pos  += n;
+        data += n;
+        left -= n;
+        if (pos > f->size)
+            f->size = pos;
+    }
+    work();                             /* the first pages leave now */
+    i = f->mode & 0x70;
+    if (i == 0x30 || i == 0x40) {       /* others may have locked it: the program has to know */
+        e = reach(f, W_SYNC);
+        if (e == E_LOCK) {
+            f->error = 0;
+            if (f->f)
+                cache_unpage(f->f, (word) (t->pos >> 9), (word) ((pos >> 9) - (t->pos >> 9)) + 1);
+            file_page.key = file_page.hi = 0;
+        }
+        if (e && e != E_FULL)
+            return e;
+        if (e)
+            pos = t->pos;
+    }
+    regs.cx = (word) (pos - t->pos);
+    t->pos  = pos;
+    t->size = f->size;
+    return 0;
+}
+
+static word do_flush(void)
+{
+    struct ofile *f = this_file();
+
+    return !f ? E_HANDLE : f->flags & (MODIFIED | CREATED) ? reach(f, W_COMMIT) : f->error;
+}
+
+/* CX:DX is the start, SI and the word on the stack are the length */
+static word do_lock(byte type)
+{
+    struct ofile *f = this_file();
+    word          e;
+
+    if (!f)
+        return E_HANDLE;
+    if (f->error)
+        return f->error;
+    if ((e = others(f)) != 0 || (e = ready(f)) != 0)
+        return e;
+    if (type == UNLOCK && (e = reach(f, W_SYNC)) != 0)
+        return e;
+    *(word *) head       = f->handle;
+    *(word *) (head + 2) = regs.dx;
+    *(word *) (head + 4) = regs.cx;
+    *(word *) (head + 6) = regs.param;
+    *(word *) (head + 8) = regs.si;
+    e = call(type, 10, 0, 0);
+    if (type == LOCK) {
+        if (!e)
+            f->locks++;
+    } else if (!e || e == E_CONFLICT) {
+        if (f->locks)
+            f->locks--;
+        if (f->flags & (MODIFIED | CREATED))    /* UNLOCK is a COMMIT, too */
+            committed(f, answer, e ? answer_length : 0);
+    }
+    return e;
 }
 
 /* ---- names */
@@ -516,8 +806,11 @@ static word cached_stat(const byte __far *path)
         return 0;
     }
     if ((from.f = cache_lookup(path, parent(path))) != NOFILE && (r = cache_record(from.f))->kind == KIND_DIR) {
-        from.handle = NOT_REMOTE;
+        from.handle = from.key = NOT_REMOTE;
+        from.file   = 0;
         from.size   = r->size;
+        from.modified = from.length = 0;
+        dir_page.key  = 0;
         template(name, last_part(path));
         e = next_entry(&from, &index, name, 0x16, &x);
         if (!e) {
@@ -539,10 +832,15 @@ static word cached_stat(const byte __far *path)
     return cache_on ? 0 : DEAD;
 }
 
+/* Without a line what the cache knows comes first; else what is closed has to arrive. */
 static word stat(const byte __far *name)
 {
-    const word e = call_path(STAT, 0, name);
+    word e;
 
+    if (link_state != LINK_UP && (e = cached_stat(name + 2)) != DEAD)
+        return e;
+    if ((e = closings()) == 0)
+        e = call_path(STAT, 0, name);
     return e == DEAD ? cached_stat(name + 2) : e;
 }
 
@@ -564,8 +862,10 @@ static word search(struct found __far *d)
 
     if (!d->handle)
         return E_NOMORE;
-    from.handle = d->handle;
+    from.handle = from.key = d->handle;
+    from.file   = 0;
     from.f      = cache_by_tag(d->tag);
+    from.modified = from.length = 0;
     if (from.f)
         from.size = cache_record(from.f)->size;
     if (!cache_on)
@@ -606,7 +906,10 @@ static word find_first(const byte __far *name)
         d->handle = 0;
     } else {
         n = attr == A_VOLUME ? 1 : parent(name + 2);    /* only the root has a label */
-        e = call(OPENDIR, 0, name + 2, n);
+        e = DEAD;
+        if (link_state == LINK_UP || cache_lookup(name + 2, n) == NOFILE)
+            if ((e = closings()) == 0)
+                e = call(OPENDIR, 0, name + 2, n);
         if (!e) {
             d->handle = ANSWER(word, 0);
             new.id    = ANSWER(dword, 2);
@@ -629,89 +932,239 @@ static word find_first(const byte __far *name)
 }
 
 /* ---- open and close */
-static word do_open(const byte __far *name)
+/* action 1: only an existing file, 2: create or empty it, 3: only create */
+static word do_open(const byte __far *name, byte action)
 {
     static struct file_rec new;
     struct sft __far *t = MK_FP(regs.es, regs.di);
-    byte              mode = (byte) regs.param, plain[11];
-    word              e, handle;
+    const word        n = length(name + 2);
+    byte              mode = (byte) regs.param, plain[11], fcb = 0, result;
+    word              e;
     int               f;
+    struct ofile     *o;
 
+    if (action != 1)
+        mode = 2;
+    if (t->mode & 0x8000)
+        fcb = 1;
     if ((mode & 0x70) > 0x40)
         mode &= 7;                      /* an FCB; DOS uses share mode 7 for it */
-    if ((mode & 7) && !(t->mode & 0x8000)) {
-        e = stat(name);                 /* programs want to know whether it exists */
-        return e ? e : E_DENIED;
+    e = DEAD;
+    f = cache_lookup(name + 2, n);
+    if (link_state == LINK_UP || !f || (mode & 7) || action != 1) {
+        e = closings();
+        for (o = ofiles; !e && f && o < ofiles + NOPEN; o++)
+            if (o->state && o->f == f && (o->flags & MODIFIED) && reach(o, W_COMMIT) == DEAD)
+                e = DEAD;
+        if (!e && !new_file())
+            return E_HANDLES;
+        if (!e) {
+            head[0] = mode;
+            head[1] = action;
+            head[2] = action == 1 ? 0 : (byte) regs.param & 0x27;
+            e = call_path(OPEN, 3, name);
+        }
     }
-    if (!files)
-        nchanged = 0;
-    req.head[0] = mode & 0x70;
-    req.head[1] = 1;                    /* only an existing file */
-    req.head[2] = 0;
-    e = call_path(OPEN, 3, name);
-    if (!e) {
-        handle   = ANSWER(word, 0);
-        new.id   = ANSWER(dword, 3);
-        new.attr = ANSWER(byte, 7);
-        new.time = ANSWER(word, 8);
-        new.date = ANSWER(word, 10);
-        new.size = ANSWER(dword, 12);
-        new.kind = KIND_FILE;
-        far_copy(new.md5, answer + 16, 16);
-        f = opened(name + 2, length(name + 2), &new);
-    } else if (e == DEAD) {
-        f = cache_lookup(name + 2, length(name + 2));
-        if (f == NOFILE || cache_record(f)->kind != KIND_FILE) {
+    if (e == DEAD && !(mode & 7) && action == 1 && link_state != LINK_UP) {
+        if (!f || cache_record(f)->kind != KIND_FILE) {
             e = cached_stat(name + 2);  /* perhaps it is known that there is none */
             return !e ? (ANSWER(byte, 4) & A_DIR) ? E_DENIED : DEAD : e;
         }
-        far_copy(&new, cache_record(f), sizeof(new));
-        handle = NOT_REMOTE;
-        if (!cache_on)
+        if (!cache_on || (o = new_file()) == 0)
             return DEAD;
-    } else
+        far_copy(&new, cache_record(f), sizeof(new));
+        o->flags = STALE;               /* opened there when the line is up again */
+        for (e = 0; e < NOPEN; e++)
+            if (ofiles[e].state && ofiles[e].f == f && (ofiles[e].flags & MODIFIED))
+                new.size = ofiles[e].size;
+        result = 1;
+    } else if (e)
         return e;
-    files++;
+    else {
+        o = new_file();
+        o->handle = ANSWER(word, 0);
+        result    = ANSWER(byte, 2);
+        new.id    = ANSWER(dword, 3);
+        new.attr  = ANSWER(byte, 7);
+        new.time  = ANSWER(word, 8);
+        new.date  = ANSWER(word, 10);
+        new.size  = ANSWER(dword, 12);
+        new.kind  = KIND_FILE;
+        far_copy(new.md5, answer + 16, 16);
+        f = opened(name + 2, n, &new);
+    }
+    o->state   = F_OPEN;
+    o->f       = f;
+    o->mode    = mode;
+    o->id      = new.id;
+    o->size    = new.size;
+    o->process = *(word __far *) (sda + SDA_PROCESS);
+    if (fcb)
+        o->flags |= ISFCB;
     if (f)
         f_open[f]++;
+    t->info = 0x8040 | drive;           /* network, not written to */
+    if (result != 1) {                  /* new or emptied: begins with a change */
+        begin(o);
+        o->size = o->limit = 0;
+        if (f)
+            cache_cut(f, 0, 0);
+        if (result == 3)
+            o->flags |= CREATED;
+        t->info &= ~0x40;
+        t->mode  = t->mode & ~7 | 2;
+    }
     template(plain, last_part(name));
     far_copy(t->name, plain, 11);
-    t->handle  = handle;
-    t->cached  = f;
-    t->id      = new.id;
+    t->number  = o - ofiles + 1;
     t->attr    = new.attr;
     t->time    = new.time;
     t->date    = new.date;
-    t->size    = new.size;
+    t->size    = o->size;
     t->pos     = 0;
     t->driver  = 0;
-    t->info    = 0x8040 | drive;        /* network, not written to */
-    t->process = *(word __far *) (sda + SDA_PROCESS);
+    t->process = o->process;
     t->machine = *(word __far *) (sda + SDA_MACHINE);
-    regs.ax    = 1;
+    regs.ax    = result;
     return 0;
 }
 
-static void do_close(void)
+/* Waits until the server has written the file to its disk.  If the line is dead and the user does
+   not want to wait any longer, the background goes on with it. */
+static word do_close(void)
 {
-    struct sft __far *t = MK_FP(regs.es, regs.di);
-    byte              i;
+    word e;
+    static struct ofile *closing;
+    struct sft __far    *t = MK_FP(regs.es, regs.di);
+    struct ofile        *f;
 
-    if (t->refs && --t->refs)
-        return;                         /* another handle still uses it */
-    if (file_page.handle == t->handle)
-        file_page.handle = 0;
-    if (files)
-        files--;
-    if (t->cached && f_open[t->cached])
-        f_open[t->cached]--;
-    if (t->handle == NOT_REMOTE)
-        return;
-    *(word *) req.head = t->handle;
-    req.head[2] = 4;                    /* nothing to be written */
-    for (i = 3; i < 7; i++)
-        req.head[i] = 0;
-    call(CLOSE, 7, 0, 0);               /* if the line is dead the server closes it itself */
+    if (!again || t->number) {
+        if (t->refs && --t->refs)
+            return 0;                   /* another handle still uses it */
+        f = this_file();
+        t->number = 0;
+        closing   = 0;
+        if (!f || f->state != F_OPEN)
+            return 0;
+        if ((t->info & 0x4000) && (f->mode & 3)) {
+            f->flags |= SETTIME;        /* the program has set the time */
+            f->time   = t->time;
+            f->date   = t->date;
+        }
+        if (f->flags & (MODIFIED | CREATED | SETTIME) || f->error)
+            closing = f;
+        start_close(f);
+    }
+    if (!closing)
+        return 0;
+    while (closing->state == F_CLOSING) {
+        if (!online())
+            return DEAD;
+        work();
+    }
+    e = closing->error;
+    closing = 0;
+    return e;
+}
+
+/* A program ends, and DOS forgets its FCBs without closing them. */
+static void end_process(void)
+{
+    const word    process = *(word __far *) (sda + SDA_PROCESS);
+    struct ofile *f;
+
+    for (f = ofiles; f < ofiles + NOPEN; f++)
+        if (f->state == F_OPEN && (f->flags & ISFCB) && f->process == process) {
+            f->flags |= DISCARD;
+            start_close(f);
+        }
+}
+
+/* ---- names */
+static word change_path(byte type, byte nhead, const byte __far *name)
+{
+    word e = closings();
+
+    if (!e)
+        e = call_path(type, nhead, name);
+    if (e == E_NOFILE && type == RMDIR)
+        e = E_NOPATH;
+    if (!e && type == DELETE)
+        cache_forget(name + 2, length(name + 2));
+    return e;
+}
+
+/* "NAME    EXT" behind a path; returns the length */
+static word add_name(byte *to, word n, const byte *name)
+{
+    byte i;
+
+    if (n > 1)
+        to[n++] = '\\';
+    for (i = 0; i < 11; i++) {
+        if (name[i] == ' ')
+            continue;
+        if (i == 8)
+            to[n++] = '.';
+        to[n++] = name[i];
+    }
+    return n;
+}
+
+/* DELETE and RENAME, also with wildcards: COMMAND.COM leaves those to us */
+static word each(byte type, const byte __far *name, const byte __far *to)
+{
+    static byte    both[160];
+    struct source  from;
+    struct entry  *x;
+    byte           mask[11], target[11], name_[11], attr = sda[SDA_ATTR], i, wild;
+    word           e, index = 0, n, k, m, last = 0, count = 0;
+
+    wild = template(mask, last_part(name));
+    if (!wild) {
+        if (type == DELETE)
+            return change_path(DELETE, 0, name);
+        n = length(name + 2);
+        k = length(to + 2);
+        if (n + 1 + k > sizeof(both))
+            return E_NOPATH;
+        far_copy(both, name + 2, n);
+        both[n] = 0;
+        far_copy(both + n + 1, to + 2, k);
+        if ((e = closings()) == 0 && (e = call(RENAME, 0, both, n + 1 + k)) == 0)
+            cache_forget(name + 2, n);
+        return e;
+    }
+    if ((e = closings()) != 0 || (e = call(OPENDIR, 0, name + 2, parent(name + 2))) != 0)
+        return e == E_NOFILE ? E_NOPATH : e;
+    from.handle = from.key = ANSWER(word, 0);
+    from.file     = 0;
+    from.f        = NOFILE;
+    from.modified = from.length = 0;
+    if (to)
+        template(target, last_part(to));
+    while ((e = next_entry(&from, &index, mask, attr & ~(A_DIR | A_VOLUME), &x)) == 0) {
+        n = parent(name + 2);
+        far_copy(both, name + 2, n);
+        n = m = add_name(both, n, x->name);
+        if (to) {
+            for (i = 0; i < 11; i++)
+                name_[i] = target[i] == '?' ? x->name[i] : target[i];
+            both[n++] = 0;
+            k = parent(to + 2);
+            far_copy(both + n, to + 2, k);
+            n += add_name(both + n, k, name_);
+        }
+        e = call(type, 0, both, n);
+        if (e == DEAD || e == E_GONE)
+            return e;
+        if (e)
+            last = e;
+        else
+            cache_forget(both, m);
+        count++;
+    }
+    return e != E_NOMORE ? e : count ? last : E_NOFILE;
 }
 
 /* ---- the rest */
@@ -757,15 +1210,28 @@ static word do_space(void)
 static word our_segment(void);
 #pragma aux our_segment = "mov ax,cs" value [ax];
 
-static byte unload(void)
+static byte unload(byte force)
 {
-    const word seg = our_segment();
-    word       t;
+    const word    seg = our_segment();
+    struct ofile *f;
+    word          t;
+    byte          open = 0;
 
-    if ((word) (VECTOR(8) >> 16) != seg || (word) (VECTOR(0x0C) >> 16) != seg || (word) (VECTOR(0x2F) >> 16) != seg)
-        return 1;
-    if (files)
+    for (t = 0; t < 5; t++) {
+        static const byte ours[5] = { 0x08, 0x0C, 0x13, 0x28, 0x2F };
+
+        if ((word) (VECTOR(ours[t]) >> 16) != seg)
+            return 1;
+    }
+    for (f = ofiles; f < ofiles + NOPEN; f++)
+        open |= f->state == F_OPEN;
+    if (open)
         return 2;
+    if (closings() && !force)
+        for (f = ofiles; f < ofiles + NOPEN; f++)
+            if (f->state && (f->flags & (MODIFIED | CREATED)) && !(f->flags & SAVED))
+                return 3;               /* the others go on when ECNET is loaded again */
+    link_address = 0;                   /* no more calls */
     if (link_state == LINK_UP) {
         call(BYE, 0, 0, 0);
         for (t = ticks; (word) (ticks - t) < 5;)
@@ -773,11 +1239,14 @@ static byte unload(void)
     }
     cache_flush();
     link_stop();
-    ask_off();
     *(word __far *) (cds + 0x43) = 0;   /* no such drive */
     _disable();
+    VECTOR(0x08) = old08;
+    VECTOR(0x13) = old13;
+    VECTOR(0x28) = old28;
     VECTOR(0x2F) = old2f;
     _enable();
+    ask_off();
     return 0;
 }
 
@@ -785,10 +1254,20 @@ static byte api(void)
 {
     byte function = (byte) regs.ax, r;
     word n;
+    struct ofile *f;
 
     if (function == EC_INFO) {
         info.link     = link_state;
-        info.files    = files;
+        info.files    = info.waiting = 0;
+        for (f = ofiles; f < ofiles + NOPEN; f++)
+            if (f->state == F_OPEN)
+                info.files++;
+            else if (f->state && (f->flags & (MODIFIED | CREATED | SETTIME)))
+                info.waiting++;
+        info.unsent    = cache_unsent;
+        info.failed    = sent.failed;
+        info.conflicts = sent.conflicts;
+        far_copy(info.name, sent.name, sizeof(info.name));
         info.sent     = link_stat.sent;
         info.received = link_stat.received;
         info.resent   = link_stat.resent;
@@ -807,12 +1286,47 @@ static byte api(void)
         regs.di = (word) &info;
         r = 0xFF;
     } else if (function == EC_UNLOAD) {
-        r = unload();
+        r = unload((byte) regs.bx);
         regs.es = psp;
     } else
         return 0;
     regs.ax = (regs.ax & 0xFF00) | r;
     return 1;
+}
+
+static word operation(byte function, const byte __far *name)
+{
+    struct sft __far *f = MK_FP(regs.es, regs.di);
+    dword             to;
+
+    switch (function) {
+    case 0x01: return change_path(RMDIR, 0, name);
+    case 0x03: return change_path(MKDIR, 0, name);
+    case 0x05: return do_chdir(name);
+    case 0x06: return do_close();
+    case 0x07: return do_flush();
+    case 0x08: return do_read();
+    case 0x09: return do_write();
+    case 0x0A: return do_lock(LOCK);
+    case 0x0B: return do_lock(UNLOCK);
+    case 0x0C: return do_space();
+    case 0x0E:
+        head[0] = (byte) regs.param;
+        return change_path(SETATTR, 1, name);
+    case 0x0F: return do_attr(name);
+    case 0x11: return each(RENAME, name, MK_FP(dos_ds, *(word __far *) (sda + SDA_NEWNAME)));
+    case 0x13: return each(DELETE, name, 0);
+    case 0x16: return do_open(name, 1);
+    case 0x17: return do_open(name, regs.param >> 8 ? 3 : 2);
+    case 0x1B: return find_first(name);
+    case 0x1C: return search(*(struct found __far * __far *) (sda + SDA_DTA));
+    case 0x21:                                  /* seek from the end */
+        to = f->size + (((dword) regs.cx << 16) | regs.dx);
+        regs.dx = (word) (to >> 16);
+        regs.ax = (word) to;
+        return 0;
+    }
+    return E_DENIED;
 }
 
 /* ---- called by ecres.asm: 0 = not for us, 1 = done, 2 = the line is dead */
@@ -830,6 +1344,9 @@ int __cdecl redir(void)
     case 0x00:                          /* is there a network? */
         regs.ax |= 0xFF;
         return 1;
+    case 0x1D:
+        end_process();
+        return 0;                       /* for all drives */
     case 0x06: case 0x07: case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x21:
         if (!(f->info & 0x8000) || (f->info & 0x3F) != drive)
             return 0;
@@ -852,27 +1369,12 @@ int __cdecl redir(void)
     }
 
     cache_tick();
-    switch (function) {
-    case 0x05: e = do_chdir(name);   break;
-    case 0x06: do_close(); e = 0;    break;
-    case 0x07: e = 0;                break;     /* flush: nothing is ever written */
-    case 0x08: e = do_read();        break;
-    case 0x0A:
-    case 0x0B: e = E_FUNCTION;       break;     /* locks: as without SHARE */
-    case 0x0C: e = do_space();       break;
-    case 0x0F: e = do_attr(name);    break;
-    case 0x16: e = do_open(name);    break;
-    case 0x1B: e = find_first(name); break;
-    case 0x1C: e = search(*(struct found __far * __far *) (sda + SDA_DTA)); break;
-    case 0x21:                                  /* seek from the end */
-        {
-            const dword to = f->size + (((dword) regs.cx << 16) | regs.dx);
-            regs.dx = (word) (to >> 16);
-            regs.ax = (word) to;
-            e = 0;
-        }
-        break;
-    default:   e = E_DENIED;         break;     /* everything that writes */
+    for (again = retrying;; again = 1) {
+        e = operation(function, name);
+        if (e == E_GONE || (e && e != DEAD && link_lost))
+            work();                     /* the handles are new: once more */
+        else if (e != DEAD || link_state != LINK_UP)
+            break;
     }
     if (function != 0x08)
         cache_flush();                          /* while reading, only when needed */
@@ -880,6 +1382,8 @@ int __cdecl redir(void)
         regs.param = drive;                     /* for INT 24h */
         return 2;
     }
+    if (e == E_CONFLICT)
+        e = E_DENIED;
     if (e) {
         regs.ax = e;
         regs.cf = 1;
@@ -895,13 +1399,20 @@ void redir_init(byte number, byte __far *area, byte __far *entry)
     dos_ds       = FP_SEG(area);
     cds          = entry;
     allowed      = FP_OFF(area) + SDA_ALLOWED;
-    info.version = 1;
+    info.version = 2;
     info.drive   = number;
     link_changed = changed;
 
+    indos        = area;
     _disable();
     old2f        = VECTOR(0x2F);
     VECTOR(0x2F) = (dword) our_segment() << 16 | (word) int2f;
+    old08        = VECTOR(0x08);
+    VECTOR(0x08) = (dword) our_segment() << 16 | (word) int08;
+    old13        = VECTOR(0x13);
+    VECTOR(0x13) = (dword) our_segment() << 16 | (word) int13;
+    old28        = VECTOR(0x28);
+    VECTOR(0x28) = (dword) our_segment() << 16 | (word) int28;
     _enable();
     cds[0] = 'A' + number;
     cds[1] = ':';

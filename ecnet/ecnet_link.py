@@ -105,7 +105,7 @@ class Link:
         s.up = False
         s.txseq = s.rxseq = 0                # next to send, next expected
         s.queue, s.unacked = deque(), deque()
-        s.partial = bytearray()
+        s.partial = {}                           # (type, request) -> its frames so far
         s.need_ack = s.send_nak = s.naked = s.resend = s.send_synack = False
         s.rto, s.timer, s.progress = RTO, None, None
 
@@ -217,9 +217,10 @@ class Link:
         s.naked = False
         s.need_ack = True
         s.stats['received'] += 1
-        s.partial += f.data
-        if len(s.partial) > MAXMSG:
+        data = s.partial.pop((f.type, f.req), b'') + f.data
+        if len(data) > MAXMSG or len(s.partial) > 16:
             s.dead = True
-        elif not f.flags & F_MORE:
-            out.append(Message(f.type, f.req, f.flags, bytes(s.partial)))
-            s.partial.clear()
+        elif f.flags & F_MORE:
+            s.partial[f.type, f.req] = data
+        else:
+            out.append(Message(f.type, f.req, f.flags, data))

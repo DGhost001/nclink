@@ -12,6 +12,7 @@
 #define SYNACK 0x03
 #define F_NAK   1
 #define F_MORE  2
+#define F_RETRY 4
 #define F_ERROR 8
 
 #define WINDOW  4
@@ -22,6 +23,8 @@
 #define QUIET   (60 * TPS)          /* PING if nothing was heard for so long, */
 #define WAITING (10 * TPS)          /* and with a request open, so that a lost line is noticed */
 #define TXROOM  (511 - 282)         /* the ring holds one more frame of any kind */
+#define OPEN_   (MAXPENDING + 2)
+#define FLOWS   (link_state == LINK_UP || link_state == LINK_HELLO)
 
 struct head { byte type, seq, ack, req, flags; };
 
@@ -46,14 +49,24 @@ static byte  need_ack;              /* frames received since our last acknowledg
 static byte  send_nak, naked;
 static word  rto, timer, progress, syn_at;
 
-static struct request *open_[MAXPENDING];
-static struct request *queue[MAXPENDING];   /* not completely in the window yet */
+static struct request *open_[OPEN_];
+static struct request *queue[OPEN_];   /* not completely in the window yet */
 static byte  qfirst, qcount;
 static word  qpos;                  /* bytes of queue[qfirst] that are */
 static byte  number;
+static word  order;
 
 static word  heard;
 static struct request ping;
+
+const char      *link_address;
+struct request   link_hello;
+byte             link_welcome[12];
+char             link_password[32];
+volatile byte    link_hurry, link_lost;
+static byte      step, had_dcd;     /* of calling again */
+static word      since, rest, dcd_at;
+static dword     server;            /* its number; 0 = we have not been connected yet */
 
 static byte  notes[MAXPENDING][6];  /* INVALIDATE to be answered */
 static byte  nfirst, ncount;
@@ -80,7 +93,7 @@ void link_init(void)
 /* ---- receiving */
 static void want_resend(void)
 {
-    if (link_state == LINK_UP && !naked)
+    if (FLOWS && !naked)
         naked = send_nak = 1;
 }
 
@@ -108,12 +121,12 @@ static void message(void)
     word room;
     byte i;
 
-    for (i = 0; i < MAXPENDING; i++) {
+    for (i = 0; i < OPEN_; i++) {
         r = open_[i];
         if (r && r->number == fbuf[3] && type == (r->type | 0x80))
             break;
     }
-    if (i == MAXPENDING)
+    if (i == OPEN_)
         return;
     if ((flags & F_ERROR) && !r->got)
         r->error = len ? fbuf[6] : 0x1F;
@@ -135,12 +148,16 @@ static void frame_in(void)
     heard = ticks;
     if (type == SYNACK) {
         if (link_state == LINK_CALL && fbuf[5] == 4 && *(dword *) (fbuf + 6) == nonce) {
-            link_state = LINK_UP;
             progress = timer = ticks;
+            if (server) {
+                link_state = LINK_HELLO;
+                link_send(&link_hello);
+            } else
+                link_state = LINK_UP;
         }
         return;
     }
-    if (link_state != LINK_UP || type == SYN)
+    if (!FLOWS || type == SYN)
         return;
     acked();
     if (type < 0x10)
@@ -195,7 +212,7 @@ static int fill(void)
     s->h.flags = 0;
     s->b  = 0;
     s->nb = 0;
-    if (ncount) {
+    if (ncount && !qpos) {             /* never between the frames of a request */
         s->h.type = INVALIDATE | 0x80;
         s->h.req  = 0;
         far_copy(s->own, notes[nfirst], 6);
@@ -205,6 +222,7 @@ static int fill(void)
         ncount--;
     } else if (qcount) {
         r     = queue[qfirst];
+        s->h.flags = r->retry;
         total = r->nhead + r->ndata;
         s->h.type = r->type;
         s->h.req  = r->number;
@@ -223,10 +241,10 @@ static int fill(void)
         }
         qpos += s->na + s->nb;
         if (qpos < total)
-            s->h.flags = F_MORE;
+            s->h.flags |= F_MORE;
         else {
             qpos   = 0;
-            qfirst = (qfirst + 1) % MAXPENDING;
+            qfirst = (qfirst + 1) % OPEN_;
             qcount--;
         }
     } else
@@ -245,7 +263,7 @@ static void keep_alive(void)
 
     if (ping.state == R_WAIT)
         return;
-    for (i = 0; i < MAXPENDING; i++)
+    for (i = 0; i < OPEN_; i++)
         if (open_[i])
             limit = WAITING;
     if (ticks - heard < limit)
@@ -255,13 +273,165 @@ static void keep_alive(void)
     link_send(&ping);
 }
 
+/* ---- calling again.  Runs from the interrupts, one step at a time */
+enum { D_REST, D_QUIET, D_PLUS, D_HANGUP, D_DIAL };
+
+static void start(void)
+{
+    byte i;
+
+    una = next = fresh = end = rxseq = 0;
+    need_ack = send_nak = naked = 0;
+    rto    = RTO;
+    syn_at = ticks - TPS;
+    qfirst = qcount = nfirst = ncount = 0;
+    qpos   = 0;
+    for (i = 0; i < OPEN_; i++)
+        if (open_[i] == &ping || open_[i] == &link_hello)
+            open_[i] = 0;
+    ping.state = R_IDLE;
+    heard      = since = ticks;
+    had_dcd    = 0;
+    link_state = LINK_CALL;
+}
+
+static void line_lost(byte first)
+{
+    link_state = LINK_DEAD;
+    if (link_address) {
+        step       = first;
+        since      = ticks;
+        link_state = first == D_REST ? LINK_DEAD : LINK_DIAL;
+        tx_flush();
+        rx_flush();
+    }
+}
+
+/* this attempt has failed */
+static void failed(void)
+{
+    line_lost(D_REST);
+    rest = rest >= 32 * TPS ? 60 * TPS : rest * 2;
+}
+
+static void puts_(const char *s)
+{
+    while (*s)
+        tx_putc(*s++);
+}
+
+/* looks at what the modem says: 0 nothing yet, else the first letter of a line */
+static byte first, second;
+
+static byte modem_line(void)
+{
+    int         c;
+    byte        r;
+
+    while ((c = rx_getc()) >= 0)
+        if (c == '\r' || c == '\n') {
+            r     = first;
+            c     = second;
+            first = second = 0;
+            if (r && !(r == 'A' && c == 'T'))       /* not the echo */
+                return r;
+        } else if (!first)
+            first = c;
+        else if (!second)
+            second = c;
+    return 0;
+}
+
+static void redial(void)
+{
+    const word time = ticks - since;
+    byte       c;
+
+    switch (step) {
+    case D_REST:
+        if (!link_hurry && time < rest)
+            return;
+        link_hurry = 0;
+        line_lost(D_QUIET);
+        return;
+    case D_QUIET:                       /* the escape sequence needs a second of silence */
+        if (time < TPS + 6)
+            return;
+        puts_("+++");
+        break;
+    case D_PLUS:
+        if (time < TPS + 6)
+            return;
+        puts_("\rATH\r");
+        break;
+    case D_HANGUP:
+        if (time < 2 * TPS)
+            return;
+        rx_flush();
+        first = second = 0;
+        puts_("ATDT");
+        puts_(link_address);
+        tx_putc('\r');
+        break;
+    case D_DIAL:
+        c = modem_line();
+        if (c == 'C') {                 /* CONNECT */
+            nonce += 0x10001UL + ticks;
+            start();
+        } else if (c == 'N' || c == 'B' || c == 'E' || time > 40 * TPS)
+            failed();                   /* NO CARRIER, BUSY, ERROR */
+        return;
+    }
+    since = ticks;
+    step++;
+}
+
+/* The server has answered HELLO: the requests without an answer again, in their
+   order, or if it has forgotten us, give them up. */
+static void welcome(void)
+{
+    struct request *r;
+    byte            i, k, resumed = link_welcome[1];
+
+    if (link_hello.error || *(dword *) (link_welcome + 2) != server) {
+        failed();                       /* another password or another folder */
+        return;
+    }
+    for (i = 0; i < OPEN_; i++) {
+        r = open_[i];
+        if (!r)
+            continue;
+        r->got = 0;
+        if (!resumed) {
+            open_[i] = 0;
+            r->error = E_GONE;
+            r->state = R_DONE;
+        } else {
+            r->error = 0;
+            r->retry = F_RETRY;
+            for (k = qcount; k && (int) (queue[k - 1]->order - r->order) > 0; k--)
+                queue[k] = queue[k - 1];
+            queue[k] = r;           /* qfirst is 0 */
+            qcount++;
+        }
+    }
+    if (!resumed)
+        link_lost = 1;
+    rest       = 4 * TPS;
+    link_state = LINK_UP;
+}
+
 /* called by ecask.asm, never twice at the same time */
 void __cdecl pump(void)
 {
     struct slot *s;
     int          r;
 
-    if (link_state != LINK_CALL && link_state != LINK_UP)
+    if (link_state == LINK_DIAL || (link_state == LINK_DEAD && link_address)) {
+        redial();
+        return;
+    }
+    if (link_state != LINK_CALL && !FLOWS)
         return;
     while ((r = rx_frame()) != 0) {
         if (r == 1)
@@ -276,12 +446,39 @@ void __cdecl pump(void)
             syn_at = ticks;
             control(SYN, 0, &nonce, 4);
         }
+        if (link_address && ticks - since > 15 * TPS)
+            failed();
         return;
     }
-    keep_alive();
+    if (link_state == LINK_HELLO && link_hello.state == R_DONE) {
+        qfirst = 0;                     /* nothing else was sent */
+        welcome();
+        if (link_state != LINK_UP)
+            return;
+    }
+    if (link_state == LINK_HELLO && ticks - since > 15 * TPS) {
+        line_lost(D_QUIET);
+        return;
+    }
+    if (link_address) {
+        /* the modem hangs up: known at once, if the cable has this line */
+        if (ask_lines() & L_DCD) {
+            had_dcd = 1;
+            dcd_at  = ticks;
+        } else if (had_dcd && ticks - dcd_at > TPS / 2) {
+            line_lost(D_PLUS);
+            return;
+        }
+        if (!server) {
+            server = *(dword *) (link_welcome + 2);
+            rest   = 4 * TPS;
+        }
+    }
+    if (link_state == LINK_UP)
+        keep_alive();
     if (una != next) {
         if (ticks - progress > DEAD) {
-            link_state = LINK_DEAD;
+            line_lost(D_QUIET);
             return;
         }
         if (ticks - timer >= rto) {
@@ -325,17 +522,9 @@ void link_start(dword n)
 
     link_state = LINK_OFF;
     nonce = n;
-    una = next = fresh = end = rxseq = 0;
-    need_ack = send_nak = naked = 0;
-    rto    = RTO;
-    syn_at = ticks - TPS;
-    qfirst = qcount = nfirst = ncount = 0;
-    qpos   = 0;
-    for (i = 0; i < MAXPENDING; i++)
+    for (i = 0; i < OPEN_; i++)
         open_[i] = 0;
-    ping.state = R_IDLE;
-    heard      = ticks;
-    link_state = LINK_CALL;
+    start();
     ask_pump();
 }
 
@@ -344,32 +533,61 @@ void link_stop(void)
     link_state = LINK_OFF;
 }
 
-/* also called by keep_alive() in the interrupt part, hence all of it with interrupts off */
+/* Also called by keep_alive() in the interrupt part, hence all of it with interrupts off.
+   Without a line the request waits for the next one. */
 int link_send(struct request *r)
 {
     byte i, k;
 
     _disable();
-    for (i = 0; i < MAXPENDING && open_[i]; i++)
+    for (i = 0; i < OPEN_ && open_[i]; i++)
         ;
-    if (i == MAXPENDING) {
+    if (i == OPEN_) {
         _enable();
         return 0;
     }
     do {
         if (++number == 0)
             number = 1;
-        for (k = 0; k < MAXPENDING && !(open_[k] && open_[k]->number == number); k++)
+        for (k = 0; k < OPEN_ && !(open_[k] && open_[k]->number == number); k++)
             ;
-    } while (k < MAXPENDING);
+    } while (k < OPEN_);
     r->number = number;
+    r->order  = order++;
+    r->retry  = 0;
     r->error  = 0;
     r->got    = 0;
     r->state  = R_WAIT;
     open_[i]  = r;
-    queue[(qfirst + qcount) % MAXPENDING] = r;
-    qcount++;
+    if (link_lost && r != &ping) {
+        r->error = E_GONE;              /* its handle is from before */
+        r->state = R_DONE;
+        open_[i] = 0;
+    } else if (link_state == LINK_UP || r == &link_hello) {
+        queue[(qfirst + qcount) % OPEN_] = r;
+        qcount++;
+    }                                   /* else welcome() sees to it */
     _enable();
     ask_pump();
+    return 1;
+}
+
+/* Gives up a request whose memory will be used for something else.  Works only as
+   long as no line is up, which will not send or answer it any more. */
+int link_cancel(struct request *r)
+{
+    byte i;
+
+    _disable();
+    if (FLOWS && r->state == R_WAIT) {
+        _enable();
+        return 0;
+    }
+    for (i = 0; i < OPEN_; i++)
+        if (open_[i] == r)
+            open_[i] = 0;
+    if (r->state == R_WAIT)
+        r->state = R_IDLE;
+    _enable();
     return 1;
 }

@@ -177,6 +177,12 @@ class LinkTest(unittest.TestCase):
         s.assertEqual([m.req for m in b.feed(a.poll(0.1), 0.1)], [1, 2])
         s.assertEqual(a.stats['timeouts'], 0)
 
+    def test_answer_between_the_frames_of_a_request(s):
+        a, b = s.pair()
+        parts = [Frame(0x24, 0, 0, 7, F_MORE, b'x' * 132), Frame(0xC0, 1, 0, 0, 0, b'invali'), Frame(0x24, 2, 0, 7, 0, b'y')]
+        got = b.feed(b''.join(map(encode, parts)), 0)
+        s.assertEqual([(m.type, m.data) for m in got], [(0xC0, b'invali'), (0x24, b'x' * 132 + b'y')])
+
     def test_window_and_wrap(s):
         a, b = s.pair()
         got = []
@@ -309,14 +315,16 @@ class FileTest(Base):
         s.error(E_DENIED, c.open, 'NUL', 1, REPLACE)
         s.error(E_HANDLE, c.read, 99, 0)
         s.error(E_DENIED, c.write, c.open('F').handle, 0, b'x')
-        s.error(E_DENIED, c.read, c.open('F', 1).handle, 0)
+        s.assertEqual(c.read(c.open('F', 1).handle, 0), b'')   # to fill up pages
         s.error(E_FUNCTION, c.call, 0x7F)
         s.error(E_PARAM, c.call, READ, b'x')
 
     def test_abort_and_vanishing_client(s):
         s.host('F', b'old')
         c = s.client()
-        h = c.open('F', 1, REPLACE).handle; c.write(h, 0, b'x'); c.close(h, abort=True)
+        o = c.open('F', 1, REPLACE)
+        s.assertEqual((o.size, o.md5), (3, hashlib.md5(b'old').digest()))       # as it was
+        h = o.handle; c.write(h, 0, b'x'); c.close(h, abort=True)
         h = c.open('N', 1, NEW).handle; c.write(h, 0, b'x'); c.close(h, abort=True)
         s.assertEqual((s.host('F'), os.listdir(s.root)), (b'old', ['F']))
         h = c.open('F', 1, REPLACE).handle; c.write(h, 0, b'x')
@@ -349,6 +357,22 @@ class FileTest(Base):
         s.error(E_DENIED, c.path_op, RMDIR, '')
         spc, free, size, total = c.diskspace()
         s.assertTrue(0 < free <= total and spc * size == 32768)
+
+    def test_left_over_files(s):
+        name = os.path.join(s.root, '.ecnet-abcd1234')
+        keep = os.path.join(s.root, '.ecnet-notes')
+        for n in (name, keep):
+            open(n, 'w').close()
+        ecnetd.remove_old(s.root, lambda m: None)
+        s.assertTrue(os.path.exists(name))                    # may be of another server
+        real, ecnetd.time.time = ecnetd.time.time, lambda: real() + 90000
+        try:
+            ecnetd.remove_old(s.root, lambda m: None)
+        finally:
+            ecnetd.time.time = real
+        s.assertFalse(os.path.exists(name))
+        s.assertTrue(os.path.exists(keep))
+        os.unlink(keep)
 
     def test_full_disk(s):
         s.host('F', b'old')
@@ -396,11 +420,14 @@ class SharingTest(Base):
         s.error(E_LOCK, b.lock, y, 149, 10)
         s.error(E_LOCK, b.write, y, 140, b'x')
         s.error(E_LOCK, b.read, y, 0)
+        s.assertEqual(len(b.call(READ, struct.pack('<HIBII', y, 0, 1, 150, 50))), 512)   # only these are wanted
+        s.error(E_LOCK, b.call, READ, struct.pack('<HIBII', y, 0, 1, 149, 2))
         b.lock(y, 150, 10)
         s.error(E_LOCK, a.unlock, x, 100, 49)
         a.write(x, 100, b'A' * 50)
         s.assertEqual(s.host('F'), b'0' * 1000)
-        a.unlock(x, 100, 50)                                  # commits
+        out = a.call(UNLOCK, struct.pack('<HII', x, 100, 50)) # commits
+        s.assertEqual(out[-16:], hashlib.md5(s.host('F')).digest())
         s.assertEqual(s.host('F'), b'0' * 100 + b'A' * 50 + b'0' * 850)
         b.lock(y, 100, 50)
         s.assertEqual(b.changed, [s.world.server.file_id(s.root + '/F')])   # known before the lock is granted
@@ -549,9 +576,17 @@ class SessionTest(Base):
         s.host('F', b'old')
         c = s.client(1)
         c.open('F', 0x12)
+        c.line.hangup()
         d = s.client(1)                                       # same computer, new boot number
         s.assertFalse(d.resumed)
         d.close(d.open('F', 0x12).handle)
+
+    def test_two_computers_with_one_number(s):
+        s.host('F', b'old')
+        c, d = s.client(1), s.client(1)                       # one disk is a copy of the other
+        h = c.open('F', 0x42).handle
+        c.write(h, 0, b'new'); d.call(PING); c.close(h)
+        s.assertEqual(s.host('F'), b'new')
 
     def test_told_after_reconnect(s):
         s.host('F', b'one')

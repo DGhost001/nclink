@@ -20,8 +20,11 @@ void put_number(dword n);
 
 /* i_cache.c */
 const char *cache_open(const char *name);   /* 0 = cache_on is set, else what is wrong */
-const char *cache_delete(const char *name);  /* what to tell the user */
+const char *cache_delete(const char *name, int force);  /* what to tell the user */
 void cache_load(dword server);              /* the server's number, from HELLO */
+word cache_foreign(dword server);           /* files that wait to be sent to another server */
+word cache_recover(void);                   /* files that were closed but not completely sent */
+extern dword cache_client, cache_boots;     /* the computer's number; 0 = none */
 word cache_pages(void);
 
 #endif

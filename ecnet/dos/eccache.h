@@ -7,7 +7,10 @@
  * records, the page records, the pages.  A page is only used if it is
  * known to be the server's current one: the MD5 of the whole file has not
  * changed since the page was stored, or the page's own MD5 is still right.
- * The MD5s all come from the server. */
+ * The MD5s all come from the server.
+ *
+ * Pages that were written here and are not in the server's file yet are never
+ * found by a later load, unless their file was closed: its record then says so. */
 #ifndef ECCACHE_H
 #define ECCACHE_H
 
@@ -34,29 +37,47 @@ struct file_rec {               /* 128 bytes */
     dword size;
     word  time, date;
     byte  attr, kind;
-    char  path[98];             /* "\DIR\NAME.EXT" and a 0 */
+    char  path[78];             /* "\DIR\NAME.EXT" and a 0 */
+    /* closed, but the server does not have all of it yet; the rest is from before */
+    byte  pending;              /* 1, or 2 if the file is new */
+    byte  settime;
+    word  count;                /* pages */
+    dword newsize, limit;       /* what is left of the old contents */
+    dword serial;
+    word  newtime, newdate;
 };
 struct page_rec {               /* 32 bytes */
-    byte  md5[16];
+    byte  md5[16];              /* or struct change */
     dword id;                   /* of the file */
     byte  version[6];           /* start of the MD5 of the whole file when this was right */
     word  page;
     byte  file;                 /* 0 = free */
-    byte  unused;
+    byte  dirty;                /* 1 = written here */
     word  stamp;
+};
+struct change {                 /* in place of the MD5 */
+    word  lo, hi;               /* what is to be sent */
+    word  first, end;           /* what has changed since the last COMMIT */
+    dword serial;               /* of these changes */
 };
 struct cache_head {
     char  magic[8];             /* "ECNETCAC" */
     word  version, pages, files;
     dword server;
+    dword client, boots;        /* the computer's number, how often ECNET was loaded */
 };
 #pragma pack()
-#define CACHE_VERSION 1
+#define CACHE_VERSION 2
 
 /* tables in memory, ecres.asm */
 extern word  pg_page[], pg_stamp[], f_hash[], f_stamp[];
 extern byte  pg_file[], pg_old[], f_open[], res_small[], res_end[];
 extern dword f_tag[];
+/* pg_stamp of pages that were written here.  They are always right. */
+#define S_UNSENT 0xFFFF
+#define S_SENT   0xFFFE         /* the server has it, but not yet in the file */
+#define S_MAX    0xFF00
+int  __cdecl pg_unsent(int from);
 int  __cdecl pg_find(int from, unsigned page, int file);
 unsigned __cdecl pg_oldest(void);
 #pragma aux pg_page "_*"
@@ -96,12 +117,28 @@ word GATE cache_hash(const char __far *path, word n);
 int  cache_lookup(const char __far *path, word n);
 struct file_rec *cache_record(int f);
 int  cache_opened(const char __far *path, word n, const struct file_rec *new);
+void cache_update(int f, const struct file_rec *new);
 int  cache_by_tag(dword tag);
 word cache_read(int f, word page, word count, byte __far *to);
 int  cache_unsure(int f, word page);
+byte cache_doubt(int slot);     /* nobody knows whether it is still right */
 void cache_check(int slot, const byte *md5);
 void cache_store(int f, word page, word count, const byte __far *from, const byte *md5);
 void cache_flush(void);
+void cache_forget(const char __far *path, word n);
+/* writing.  0 = no room: everything is waiting to be sent */
+word cache_write(int f, word page, word count, const byte __far *from, dword serial);
+byte cache_change(int f, word page, const byte *from, word lo, word hi, dword serial);
+extern word cache_unsent;       /* pages */
+byte cache_waits(int f);        /* has some of them */
+void cache_send(int slot, byte *to, word *lo, word *hi, byte all);
+void cache_again(int f);        /* all of them are to be sent once more */
+void cache_cut(int f, dword size, byte *buffer);
+void cache_commit(int f, const struct file_rec *new, byte keep);
+void cache_drop(int f);
+void cache_unpage(int f, word page, word count);
+void cache_closed(int f, const struct file_rec *change);
+extern void lost_pages(int f);  /* ecwrite.c: some that were sent had to go */
 void cache_tick(void);
 
 #endif

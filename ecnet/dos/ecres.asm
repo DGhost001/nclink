@@ -23,15 +23,18 @@ ISTACK  equ 1024
         segment T_BSS public align=16 class=T_BSS
         segment I_CONST public align=16 class=I_DATA
         segment I_BSS public align=2 class=I_BSS
+        segment I_STACK stack align=16 class=STACK
         segment I_TEXT public align=1 class=I_CODE
-        group DGROUP _DATA _BSS T_BSS I_CONST I_BSS
+        group DGROUP _DATA _BSS T_BSS I_CONST I_BSS I_STACK
 
         global _small_code_, _int2f, _old2f, _rg, _res_end, _psp, _allowed
         global _dos, _multiplex, _ignore
         extern _redir, start_here_
 
         global _res_small, _pg_page, _pg_stamp, _pg_file, _pg_old, _f_tag, _f_hash, _f_stamp, _f_open
-        global _pg_find, _pg_oldest, _call_driver
+        global _pg_find, _pg_oldest, _pg_unsent, _call_driver
+        global _int08, _int13, _int28, _old08, _old13, _old28, _indos, _work_left, _retrying
+        extern _background
         segment T_BSS
 _res_small:
 _pg_page  resw PAGES            ; which page of the file
@@ -52,7 +55,10 @@ _psp    resw 1
 _allowed resw 1                 ; DOS: what INT 24h may answer
 dos_ss  resw 1
 dos_sp  resw 1
+_indos  resd 1                  ; two bytes: DOS is asking INT 24h, DOS is busy
 rbusy   resb 1
+_work_left resb 1               ; something is to be done in the background
+_retrying resb 1                ; the same call again, after INT 24h
         alignb 2
         resb RSTACK
 rstktop:
@@ -60,6 +66,10 @@ rstktop:
         segment _TEXT
 _small_code_:                   ; Watcom's libraries want it
 _old2f  dd 0
+_old08  dd 0
+_old13  dd 0
+_old28  dd 0
+in13    db 0                    ; the disk is in use
 header  dd -1                   ; a driver header for INT 24h: a block device
         dw 0, 0, 0
         db 1, 0, 0, 0, 0, 0, 0, 0
@@ -116,6 +126,7 @@ _int2f: cmp ah,11h
         mov bp,sp
         add bp,16
         mov byte [rbusy],0
+        mov byte [_retrying],0
         dec al
         jz .done
         dec al
@@ -158,6 +169,7 @@ _int2f: cmp ah,11h
         add bp,16
         cmp al,1
         jne .fail
+        mov byte [_retrying],1
         call .back
         jmp _int2f
 .fail:  mov word [bp-16],53h    ; failed by INT 24h
@@ -176,6 +188,97 @@ _int2f: cmp ah,11h
         pop bp
         jmp [cs:ret_ip]
 ret_ip  dw 0
+
+; ---------------------------------------------------------------- the background
+; What was written is read from the disk and sent, while DOS and the disk are idle.  The
+; interrupts of the ASK do the sending itself.
+_int13: inc byte [cs:in13]
+        pushf
+        call far [cs:_old13]
+        pushf
+        dec byte [cs:in13]
+        popf
+        sti
+        retf 2
+
+_int08: pushf
+        call far [cs:_old08]
+        cli
+        push ax
+        push bx
+        push ds
+        push es
+        mov ax,DGROUP
+        mov ds,ax
+        cmp byte [_work_left],0
+        je idle
+        les bx,[_indos]
+        cmp byte [es:bx+1],0
+        jne idle
+        mov al,0Bh              ; inside another interrupt?
+        out 20h,al
+        jmp short $+2
+        in al,20h
+        mov ah,al
+        mov al,0Ah
+        out 20h,al
+        or ah,ah
+        jnz idle
+        jmp short bg
+
+; DOS waits for a key; it can be called then, except for its first functions
+_int28: pushf
+        call far [cs:_old28]
+        cli
+        push ax
+        push bx
+        push ds
+        push es
+        mov ax,DGROUP
+        mov ds,ax
+        cmp byte [_work_left],0
+        je idle
+        les bx,[_indos]
+bg:     cmp byte [es:bx],0
+        jne idle
+        mov al,[rbusy]
+        or al,[cs:in13]
+        jnz idle
+        inc byte [rbusy]
+        inc byte [es:bx+1]      ; other resident programs keep away
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push es
+        push bx
+        cld
+        mov [dos_ss],ss
+        mov [dos_sp],sp
+        mov ax,ds
+        mov es,ax
+        mov ss,ax
+        mov sp,rstktop
+        sti
+        call _background
+        cli
+        mov ss,[dos_ss]
+        mov sp,[dos_sp]
+        pop bx
+        pop es
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        dec byte [es:bx+1]
+        mov byte [rbusy],0
+idle:   pop es
+        pop ds
+        pop bx
+        pop ax
+        iret
 
 ; ---------------------------------------------------------------- cache
 ; int pg_find(int from, unsigned page, int file);  the next slot that has this page, or -1
@@ -210,6 +313,32 @@ _pg_find:
         pop es
         pop di
         pop bx
+        pop bp
+        ret
+
+; int pg_unsent(int from);  the next slot with the stamp FFFF, or -1
+_pg_unsent:
+        push bp
+        mov bp,sp
+        push di
+        push es
+        push ds
+        pop es
+        cld
+        mov ax,-1
+        mov di,[bp+4]
+        mov cx,PAGES
+        sub cx,di
+        jbe .end
+        shl di,1
+        add di,_pg_stamp
+        repne scasw
+        jne .end
+        mov ax,di
+        sub ax,_pg_stamp+2
+        shr ax,1
+.end:   pop es
+        pop di
         pop bp
         ret
 
@@ -306,7 +435,8 @@ gip     dw 0
 gcs     dw 0
 
 ; ---------------------------------------------------------------- only while loading
-        segment I_BSS
+; It must be named in the header of the EXE file: DOS writes the start address below it.
+        segment I_STACK
         resb ISTACK
 istktop:
 

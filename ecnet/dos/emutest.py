@@ -6,8 +6,9 @@
 Runs ECTEST.EXE in a headless emulated EC 1834 (../../../harness) whose modem
 dials an ecnetd.py started here.  With /T the modem is not used.
 With --drive it loads ECNET.EXE instead, compares the network drive with a copy on
-C: (ecdtest.c), uses it with COMMAND.COM and unloads it."""
-import argparse, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+C: (ecdtest.c), uses it with COMMAND.COM and unloads it.  With --part 5 it writes
+(ecwtest.c) and compares the server's files with those on the hard disk."""
+import argparse, json, os, random, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.realpath(HERE + '/../../..')
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -22,9 +23,20 @@ ap.add_argument('--realtime', action='store_true',
                 help='not faster than a real machine; without it --delay and the timeouts of the server '
                      'are several times longer for the guest')
 ap.add_argument('--touch', action='store_true', help='another program appends to the file while it is read')
+ap.add_argument('--seed', type=int, default=1, help='for ECWTEST')
+ap.add_argument('--parts', default='nsml', help='for ECWTEST')
+ap.add_argument('--drop', type=int, default=0, help='the connection breaks each time about so many bytes went through')
+ap.add_argument('--silent', action='store_true', help='--drop: without the modem noticing')
+ap.add_argument('--restart', type=int, default=0, metavar='N', help='the server is started anew after every N WRITEs')
 ap.add_argument('--drive', action='store_true', help='test the network drive')
 ap.add_argument('--part', type=int, default=0, help='1: only ECDTEST, 2: only COMMAND.COM, 3: the line dies during COPY, '
-                     '4: refusals while loading, a file that grows')
+                     '4: refusals while loading, a file that grows, 5: ECWTEST')
+ap.add_argument('--answers', default='wua', help='keys for "Abort, retry, fail"; then always a')
+ap.add_argument('--no-cache', action='store_true', help='load with /C-')
+ap.add_argument('--server', type=int, default=0, metavar='PORT', help='use this server instead of a new one')
+ap.add_argument('--full', type=int, default=0, metavar='BYTES', help='no file of the server gets longer')
+ap.add_argument('--kill-at', metavar='TEXT:N', help="pull the plug when TEXT is N times in the server's log")
+ap.add_argument('--change-at', metavar='TEXT:N:FILE', help='append to a served file at that moment')
 ap.add_argument('--limit', type=float, default=100, help='seconds until it is stopped')
 ap.add_argument('--batch', help='run this batch file instead; ADDRESS is replaced')
 ap.add_argument('--exe', default=HERE + '/ECNET.EXE', help='another ECNET.EXE')
@@ -57,6 +69,7 @@ def relay(src, dst, rnd, up, total):
             except OSError:
                 return
     threading.Thread(target=sender, daemon=True).start()
+    limit = a.drop and rnd.randrange(a.drop // 2, a.drop * 3 // 2)
     while True:
         try:
             data = src.recv(4096)
@@ -65,7 +78,8 @@ def relay(src, dst, rnd, up, total):
         out = bytearray()
         for b in data:
             total[0] += 1
-            if a.cut and total[0] > a.cut:
+            limit -= 1
+            if a.cut and total[0] > a.cut or a.drop and limit <= 0:
                 break
             if rnd.random() < a.errors:
                 kind = rnd.randrange(3)
@@ -81,6 +95,16 @@ def relay(src, dst, rnd, up, total):
                 else:
                     continue
             out.append(b)
+        if a.drop and limit <= 0 and data:
+            if not a.silent:
+                print('line dropped', file=sys.stderr)
+                for x in (src, dst):
+                    try:
+                        x.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                return
+            continue
         with cond:
             queue.append((time.monotonic() + a.delay, bytes(out) if data else None))
             cond.notify()
@@ -95,7 +119,11 @@ def bad_line(port):
         rnd, total = random.Random(1), [0]
         while True:
             c, _ = ls.accept()
-            d = socket.create_connection(('127.0.0.1', port))
+            try:
+                d = socket.create_connection(('127.0.0.1', port))
+            except OSError:
+                c.close()
+                continue
             for x in (c, d):
                 x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             threading.Thread(target=relay, args=(c, d, rnd, True, total), daemon=True).start()
@@ -114,7 +142,7 @@ def watch(path):
             f.write(c.encode() + b'\n'); f.flush()
             return json.loads(f.readline())
         t0 = time.monotonic()
-        screen, i, keys = '', 0, iter('wua')         # retry, fail, abort
+        screen, i, keys = '', 0, iter(a.answers)     # retry, fail, abort
         while 'BATCH OVER' not in screen and time.monotonic() - t0 < a.limit:
             i += 1
             ask('step 20' if a.realtime else 'step 1000')
@@ -123,7 +151,7 @@ def watch(path):
             if i % 50 == 0 or not a.realtime:
                 screen = '\n'.join(bytes.fromhex(x).decode('cp437').rstrip('\0 ') for x in ask('text')['chars'])
                 last = [x for x in screen.split('\n') if x][-1:]
-                if a.part == 3 and last and last[0].startswith('A(bbruch)') and last[0].endswith('?'):
+                if last and last[0].startswith('A(bbruch)') and last[0].endswith('?'):
                     asked.append(next(keys, 'a'))
                     code = {'w': 17, 'u': 22, 'a': 30}[asked[-1]]
                     ask(f'key down {code}'); ask('step 60'); ask(f'key up {code}'); ask('step 300')
@@ -235,7 +263,63 @@ ecnet /u >>ectest.log
 ecdtest /M >>ectest.log
 echo BATCH OVER
 """
+WRITE_TEST = r"""ecdtest /M >ectest.log
+ecnet n: ADDRESS >>ectest.log
+ecwtest N:\W C:\W SEED PARTS >>ectest.log
+ecnet >>ectest.log
+md n:\w\cmd
+copy c:\ref\sizes\*.* n:\w\cmd >>ectest.log
+ren n:\w\cmd\s5*.bin t*.dat
+del n:\w\cmd\*3.bin
+copy n:\w\cmd\t511.dat+n:\w\cmd\t512.dat n:\w\cmd\both.txt >>ectest.log
+echo one >n:\w\cmd\echo.txt
+echo two >>n:\w\cmd\echo.txt
+md c:\w\cmd
+copy c:\ref\sizes\*.* c:\w\cmd >>ectest.log
+ren c:\w\cmd\s5*.bin t*.dat
+del c:\w\cmd\*3.bin
+copy c:\w\cmd\t511.dat+c:\w\cmd\t512.dat c:\w\cmd\both.txt >>ectest.log
+echo one >c:\w\cmd\echo.txt
+echo two >>c:\w\cmd\echo.txt
+ecwtest /B n:\big.dat 40 >>ectest.log
+ecnet /u >>ectest.log
+ecdtest /M >>ectest.log
+echo BATCH OVER
+"""
 asked = []
+
+
+def serve(port):
+    return subprocess.Popen([sys.executable, HERE + '/../ecnetd.py', '--listen', f'127.0.0.1:{port}', '-v', work + '/served']
+                            + (['--password', 'secret'] if a.part == 4 else []),
+                            preexec_fn=(lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (a.full, a.full))) if a.full else None,
+                            stdout=open(work + '/server.log', 'a'), stderr=subprocess.STDOUT)
+
+
+def logged(what):
+    text, n = what.rsplit(':', 1)
+    return open(work + '/server.log').read().count(text) >= int(n)
+
+
+def change_at():
+    what, name = a.change_at.rsplit(':', 1)
+    while not logged(what):
+        time.sleep(0.01)
+    with open(f'{work}/served/{name}', 'ab') as f:
+        f.write(b'changed on the host')
+
+
+def restarts(port):
+    global srv
+    n = 0
+    while True:
+        time.sleep(0.05)
+        now = open(work + '/server.log').read().count(': WRITE ')
+        if now - n >= a.restart:
+            srv.kill(); srv.wait()               # as with a power failure: nothing is put in order
+            print('server started anew', file=sys.stderr)
+            srv = serve(port)
+            n = now
 
 
 def grow():
@@ -251,9 +335,35 @@ def from_disk(name):
     return subprocess.run(['mtype', '-i', img + '@@8704', name], capture_output=True).stdout
 
 
+def same_trees(name):
+    """the directory on the hard disk and the one on the server"""
+    os.makedirs(work + '/disk')
+    subprocess.run(['mcopy', '-s', '-m', '-i', img + '@@8704', '::' + name, work + '/disk'])
+    out = []
+    trees = [{os.path.relpath(os.path.join(d, f), top): os.path.join(d, f) for d, ds, fs in os.walk(top) for f in ds + fs
+              if not f.startswith('.ecnet-')}         # of a server that was killed
+             for top in (f'{work}/served/{name}', f'{work}/disk/{name}')]
+    if trees[0].keys() != trees[1].keys() or not trees[0]:
+        out.append(f'only on one side: {trees[0].keys() ^ trees[1].keys()}')
+    for f in trees[0].keys() & trees[1].keys():
+        p, q = trees[0][f], trees[1][f]
+        if os.path.isfile(p):
+            x, y = open(p, 'rb').read(), open(q, 'rb').read()
+            if x != y:
+                at = next((i for i, (c, d) in enumerate(zip(x, y)) if c != d), min(len(x), len(y)))
+                out.append(f'server and hard disk differ: {f}, {len(x)} and {len(y)} bytes, first at {at}')
+            if f.startswith('cmd/s') and int(os.path.getmtime(p)) != int(os.path.getmtime(q)):
+                out.append(f'time: {f}')
+    return out
+
+
 def check_drive(log, listing):
     """what is wrong in the output of the batch file"""
     log = log.replace('\r', '')
+    if a.part == 5:
+        bad = [l for l in log.split('\n') if 'WRONG' in l] + [w for w in ('All right.', 'ECNET is unloaded', 'result 0') if w not in log]
+        free = [l for l in log.split('\n') if l.startswith('free ')]
+        return bad + (['memory'] if len(free) != 2 or free[0] != free[1] else []) + same_trees('W')
     if a.part == 4:
         free = [l for l in log.split('\n') if l.startswith('free ')]
         return [w for w in ('wants another password', 'This drive letter is in use', 'No connection', 'ECNET is not loaded',
@@ -315,17 +425,20 @@ try:
         fresh = True
         os.mkdir(work + '/served')
     listing = tree(work + '/served') if a.drive and fresh else None
-    srv = subprocess.Popen([sys.executable, HERE + '/../ecnetd.py', '--listen', '127.0.0.1:0', '-v', work + '/served']
-                           + (['--password', 'secret'] if a.part == 4 else []),
-                           stdout=open(work + '/server.log', 'w'), stderr=subprocess.STDOUT)
-    for _ in range(50):
+    srv = serve(0) if not a.server else None
+    log = f'127.0.0.1:{a.server}'
+    for _ in range(50 if srv else 0):
         time.sleep(0.1)
         log = open(work + '/server.log').read()
         if '127.0.0.1:' in log:
             break
     port = log.split('127.0.0.1:')[1].split()[0].strip('.,')
-    if a.errors or a.delay or a.telnet or a.cut:
+    if a.errors or a.delay or a.telnet or a.cut or a.drop:
         port = bad_line(int(port))
+    if a.restart:
+        threading.Thread(target=restarts, args=(int(log.split('127.0.0.1:')[1].split()[0].strip('.,')),), daemon=True).start()
+    if a.change_at:
+        threading.Thread(target=change_at, daemon=True).start()
     if a.part == 4:
         threading.Thread(target=grow, daemon=True).start()
     if a.touch:
@@ -337,20 +450,24 @@ try:
     cmd = ' '.join(args if any(x.upper() == '/T' for x in args) else [f'127.0.0.1:{port}'] + args)
     open(work + '/T.BAT', 'w', newline='').write(f'ectest {cmd} >ectest.log\r\necho BATCH OVER\r\n')
     if a.drive:
-        lines = {3: DEAD_TEST, 4: LOAD_TEST}.get(a.part, DRIVE_TEST).splitlines(True)
+        lines = {3: DEAD_TEST, 4: LOAD_TEST, 5: WRITE_TEST.replace('SEED', str(a.seed)).replace('PARTS', a.parts)}.get(a.part, DRIVE_TEST).splitlines(True)
         if a.part == 1:
             lines = [l for l in lines if l.startswith(('ecdtest', 'ecnet', 'echo'))]
         if a.part == 2:
             lines = [l for l in lines if not l.startswith('ecdtest N:')]
         if a.batch:
             lines = open(a.batch).readlines()
+        if a.no_cache:
+            lines = [l.replace('ADDRESS', 'ADDRESS /C-') for l in lines]
+        if a.restart:
+            lines = [l.replace('big.dat 40', f'big.dat {a.restart // 3}') for l in lines]    # else it is never done
         open(work + '/T.BAT', 'w', newline='').write(
             ''.join(lines).replace('\\\\', '\\').replace('ADDRESS', f'127.0.0.1:{port}').replace('\n', '\r\n'))
         for d in ('REF', 'COPIES'):
             subprocess.run(['mdeltree', '-i', img + '@@8704', '::' + d], stderr=subprocess.DEVNULL)
         subprocess.run(['mcopy', '-s', '-i', img + '@@8704', os.path.realpath(work + '/served'), '::REF'], check=True)
         subprocess.run(['mmd', '-i', img + '@@8704', '::COPIES'], check=True)
-        for f in (a.exe, HERE + '/ECDTEST.EXE'):
+        for f in (a.exe, HERE + '/ECDTEST.EXE', HERE + '/ECWTEST.EXE'):
             subprocess.run(['mcopy', '-o', '-i', img + '@@8704', f, '::'], check=True)
     for f in (work + '/AUTOEXEC.BAT', work + '/T.BAT', HERE + '/ECTEST.EXE'):
         subprocess.run(['mcopy', '-o', '-i', img + '@@8704', f, '::'], check=True)
@@ -359,34 +476,34 @@ try:
     ecrun = [sys.executable, ROOT + '/harness/ecrun.py', '--tree', a.tree, *cfg, '--cfg', f'Hard disks|hdd_01_fn={img}']
     start = ['wait text 100000 C:\\>', 'step 1500', 'type t\\n']
     r = run([*ecrun, '--serve', work + '/vm', *start])
-    if a.kill:
+    if a.kill or a.kill_at:
         with socket.socket(socket.AF_UNIX) as sock:     # leave the emulator running, then kill it
             sock.connect(work + '/vm/s')
             f = sock.makefile('rwb')
             t0 = time.monotonic()
-            while time.monotonic() - t0 < a.kill:
+            while not logged(a.kill_at) and time.monotonic() - t0 < a.limit if a.kill_at else time.monotonic() - t0 < a.kill:
                 f.write(b'step 50\n'); f.flush(); f.readline()
             for g in groups:
                 os.killpg(g, signal.SIGKILL)
             time.sleep(0.5)
         groups.clear()
-        print(f'killed after {a.kill} s')
+        print(f'killed after {time.monotonic() - t0:.1f} s')
     else:
         watch(work + '/vm/s')
     log = subprocess.run(['mtype', '-i', img + '@@8704', '::ECTEST.LOG'], capture_output=True).stdout.decode('cp437')
     if a.drive:
         bad = check_drive(log, listing)
-        print('\n'.join(l for l in log.replace('\r', '').split('\n') if a.show or bad or l.startswith(('speed', 'space')))
+        print('\n'.join(l for l in log.replace('\r', '').split('\n') if a.show or bad or l.startswith(('speed', 'space')) or ' KB written' in l)
               + '\n' + ('\n'.join(bad) or 'The network drive is right.'))
         log = '' if bad else 'Done.'
     else:
         print(log.replace('\r', ''), end='')
-    if a.kill:
+    if a.kill or a.kill_at:
         sys.exit(0)
     ok = 'Done.' in log and 'WRONG' not in log or '0 wrong' in log
     if not ok:
         print('--- emulator\n' + r.stdout[-2500:] + r.stderr[-1500:])
-        print('--- server\n' + open(work + '/server.log').read()[-2500:])
+        print('--- server\n' + (open(work + '/server.log').read()[-2500:] if srv else ''))
     elif a.log:
         print('--- server\n' + open(work + '/server.log').read())
     sys.exit(not ok)

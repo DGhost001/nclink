@@ -11,7 +11,10 @@
 #include "eclink.h"
 #include "ecredir.h"
 #include "eccache.h"
+#include "ecfile.h"
 #include "ecinit.h"
+
+dword cache_client, cache_boots;
 
 #define CHUNK 8                     /* sectors */
 static byte buffer[CHUNK * PAGE], buffer2[PAGE];
@@ -154,6 +157,14 @@ static const char *map(word handle)
     return 0;
 }
 
+/* something that is not the same every day */
+static word clock_date(void)
+{
+    r.ds = 0;
+    call(0x2A00);
+    return r.dx ^ r.cx << 9;
+}
+
 /* writes a new, empty cache */
 static byte clear(dword server)
 {
@@ -171,6 +182,8 @@ static byte clear(dword server)
     h->pages   = PAGES;
     h->files   = FILES;
     h->server  = server;
+    h->client  = cache_client;
+    h->boots   = cache_boots;
     return cache_io(8, 0, 1, buffer);
 }
 
@@ -185,6 +198,11 @@ const char *cache_open(const char *name)
     if (call(0x3000) >> 8 > 30)
         return "Works only with DOS or DCP up to 3.30.";
     handle = dos_call(0x3D00, 0, 0, name);
+    if (!r.cf && !dos_call(0x3F00, handle, PAGE, buffer) && !r.cf) {
+        dos_call(0x3E00, handle, 0, 0);         /* empty: the power failed while it was made */
+        r.cf = 1;
+        r.ax = 2;
+    }
     if (r.cf) {
         if (r.ax != 2)
             return "The file cannot be opened.";
@@ -218,11 +236,17 @@ const char *cache_open(const char *name)
         if (r.cf)
             return "The file cannot be opened.";
     } else {
+        seek(handle, 0);
         i = dos_call(0x3F00, handle, PAGE, buffer);
-        if (i != PAGE || !same((byte *) h->magic, (const byte *) magic, 8) || h->version != CACHE_VERSION
-            || h->pages != PAGES || h->files != FILES) {
+        if (i != PAGE || !same((byte *) h->magic, (const byte *) magic, 8)) {
             dos_call(0x3E00, handle, 0, 0);
-            return "This is not a cache file of this version. ECNET /D deletes one.";
+            return "This is not a cache of ECNET.";
+        }
+        if (h->version != CACHE_VERSION || h->pages != PAGES || h->files != FILES)
+            fresh = 1;                              /* of another version */
+        else {
+            cache_client = h->client;
+            cache_boots  = h->boots;
         }
     }
     r.ds = 0;
@@ -231,7 +255,15 @@ const char *cache_open(const char *name)
     dos_call(0x3E00, handle, 0, 0);
     if (problem)
         return problem;
+    if (!cache_client)
+        cache_client = *(dword __far *) MK_FP(0x40, 0x6C) ^ (dword) clock_date() << 16 | 1;
+    cache_boots++;
     if (fresh && clear(0))
+        return "The disk cannot be written to.";
+    if (cache_io(4, 0, 1, buffer))
+        return "The disk cannot be read.";
+    h->boots = cache_boots;
+    if (cache_io(8, 0, 1, buffer))
         return "The disk cannot be written to.";
     /* read-only, hidden, system: must not be deleted or moved while its sectors are used */
     dos_call(0x4301, 0, 7, name);
@@ -239,21 +271,107 @@ const char *cache_open(const char *name)
     return 0;
 }
 
-const char *cache_delete(const char *name)
+const char *cache_delete(const char *name, int force)
 {
+    struct file_rec   *f = (struct file_rec *) buffer;
     struct cache_head *h = (struct cache_head *) buffer;
-    word handle, n;
+    word handle, n, i, k;
 
     handle = dos_call(0x3D00, 0, 0, name);
     if (r.cf)
         return "There is no such file.";
     n = dos_call(0x3F00, handle, PAGE, buffer);
-    dos_call(0x3E00, handle, 0, 0);
-    if (n != PAGE || !same((byte *) h->magic, (const byte *) magic, 8))
+    if (n != PAGE || !same((byte *) h->magic, (const byte *) magic, 8)) {
+        dos_call(0x3E00, handle, 0, 0);
         return "This is not a cache of ECNET.";
+    }
+    if (h->version == CACHE_VERSION && !force) {
+        seek(handle, FILE_AT);
+        for (i = 0; i < FILES / 4 && dos_call(0x3F00, handle, PAGE, buffer) == PAGE; i++)
+            for (k = 0; k < 4; k++)
+                if (f[k].kind && f[k].path[0] && f[k].pending) {
+                    dos_call(0x3E00, handle, 0, 0);
+                    return "has files that were not sent to the server yet. /D /F deletes it all the same.";
+                }
+    }
+    dos_call(0x3E00, handle, 0, 0);
     dos_call(0x4301, 0, 0, name);
     dos_call(0x4100, 0, 0, name);
     return r.cf ? "The file cannot be deleted." : "deleted.";
+}
+
+static dword waiting[FILES + 1];        /* serial numbers of files that were closed */
+static word  found[FILES + 1];          /* their pages */
+
+/* calls each(number, record) for the files that were closed, but are not completely on the server */
+static word pending_files(void (*each)(int f, struct file_rec *r))
+{
+    struct file_rec *f = (struct file_rec *) buffer;
+    word             i, k, n = 0;
+
+    for (i = 0; i < FILES / 4; i++) {
+        if (cache_io(4, FILE_AT + i, 1, buffer))
+            return n;
+        for (k = 0; k < 4; k++)
+            if (f[k].kind && f[k].path[0] && f[k].pending) {
+                n++;
+                if (each)
+                    each(i * 4 + k + 1, &f[k]);
+            }
+    }
+    return n;
+}
+
+word cache_foreign(dword server)
+{
+    if (cache_io(4, 0, 1, buffer) || ((struct cache_head *) buffer)->server == server)
+        return 0;
+    return pending_files(0);
+}
+
+static void recover(int f, struct file_rec *p)
+{
+    struct ofile *e;
+    word          i;
+
+    put(p->path);
+    put("\r\n");
+    for (e = ofiles; e < ofiles + NOPEN && e->state; e++)
+        ;
+    if (e == ofiles + NOPEN || found[f] != p->count) {
+        /* cannot happen, but half a file must not be sent */
+        put("  is not complete and cannot be sent.\r\n");
+        for (i = 0; i < PAGES; i++)
+            if (pg_file[i] == f && pg_stamp[i] == S_UNSENT) {
+                pg_file[i] = pg_stamp[i] = 0;
+                cache_unsent--;
+            }
+        p->pending = 0;
+        cache_io(8, FILE_AT + ((f - 1) >> 2), 1, buffer);
+        return;
+    }
+    f_open[f] = 1;
+    e->state  = F_CLOSING;
+    e->want   = W_CLOSE;
+    e->f      = f;
+    e->mode   = 2;
+    e->flags  = STALE | MODIFIED | SAVED | (p->pending == 2 ? CREATED : 0) | (p->settime ? SETTIME : 0);
+    e->id     = p->id;
+    e->size   = p->newsize;
+    e->limit  = p->limit;
+    e->serial = p->serial;
+    e->time   = p->newtime;
+    e->date   = p->newdate;
+}
+
+word cache_recover(void)
+{
+    if (!pending_files(0))
+        return 0;
+    put("Files that were not sent completely before:\r\n");
+    pending_files(recover);
+    work_left = 1;
+    return 1;
 }
 
 /* fills the tables in memory */
@@ -266,6 +384,7 @@ void cache_load(dword server)
     /* the start of the MD5s, to compare with the pages' version */
     static byte        version[FILES + 1][6];
     static dword       id[FILES + 1];
+    struct change     *c;
 
     if (cache_io(4, 0, 1, buffer))
         return;
@@ -289,6 +408,7 @@ void cache_load(dword server)
             f_tag[i + k + 1] = *(dword *) f->md5;
             id[i + k + 1]    = f->id;
             far_copy(version[i + k + 1], f->md5, 6);
+            waiting[i + k + 1] = f->pending ? f->serial : 0;
         }
     }
     for (i = 0; i < PAGES; i += CHUNK * 16) {
@@ -301,6 +421,17 @@ void cache_load(dword server)
             p = (struct page_rec *) buffer + k;
             if (!p->file || p->file > FILES || !f_hash[p->file] || p->id != id[p->file])
                 continue;
+            if (p->dirty) {
+                c = (struct change *) p->md5;
+                if (!waiting[p->file] || c->serial != waiting[p->file])
+                    continue;               /* its file was never closed */
+                found[p->file]++;
+                pg_file[i + k]  = p->file;
+                pg_page[i + k]  = p->page;
+                pg_stamp[i + k] = S_UNSENT;
+                cache_unsent++;
+                continue;
+            }
             pg_file[i + k]  = p->file;
             pg_page[i + k]  = p->page;
             pg_stamp[i + k] = p->stamp;

@@ -4,8 +4,8 @@ A network drive for DOS over a serial line and a modem that dials IP addresses
 ([Zimodem](https://github.com/bozimmerman/Zimodem), or the modem of
 [86Box](https://86box.net)), made for the Robotron EC 1834 at 19200 baud.
 
-So far: the server, a test client, and for DOS a drive with a local cache that can only
-be read. Writing and dialing again after a lost connection do not exist yet.
+So far: the server, a test client, and for DOS a drive with a local cache that can be read and
+written and dials again by itself. An interface for other programs does not exist yet.
 
 | File | |
 | --- | --- |
@@ -46,18 +46,37 @@ use it in your own network only.
 ECNET 192.168.1.10:1834 [/Ppassword]       dials and adds the next free drive letter
 ECNET N: 192.168.1.10:1834                 the same with a chosen letter
 ECNET                                      shows the state
-ECNET /U                                   hangs up and removes the drive
+ECNET /U                                   sends what is left, hangs up and removes the drive
 ECNET /D                                   deletes the cache file
 ```
 
 `/B9600` sets another speed, `/N` is for a cable without CTS, `/CD:\MY.CAC` puts the cache
-elsewhere, `/C-` does without. The drive takes 34 KB of memory, 22 KB without cache, and needs DOS or DCP 3.10 to 3.31 and a `LASTDRIVE` in CONFIG.SYS that has room
-for the letter. Only DCP 3.30 has been tested.
+elsewhere, `/C-` does without. With `/F`, `/U` and `/D` also work if files are not completely on the server.
+The drive takes 48 KB of memory, 37 KB without cache, and needs DOS or DCP 3.10 to 3.31 and a
+`LASTDRIVE` in CONFIG.SYS that has room for the letter. Only DCP 3.30 has been tested.
 
-- Everything that reads works: `DIR`, `CD`, `COPY` from it, programs and batch files
-  started from it, also old programs that use FCBs. Whatever writes gets "access denied".
-- If the line is lost, DOS reports after 30 to 40 seconds that the drive is not ready.
-  Retry does not help yet: `ECNET /U`, then load it again.
+- It works like a local drive, also for programs that are started from it, that lock parts of
+  files, or that use FCBs.
+- If the line is lost, ECNET dials again by itself, first after 4 seconds, later once a minute.
+  A program that needs the drive meanwhile gets "drive not ready" from DOS after a while; Retry
+  dials at once.
+
+### Writing
+
+- What a program writes goes to the cache and is sent in the background, by the timer and
+  while DOS waits for a key. The program only waits if the cache is full.
+- **Closing a file, flushing it (INT 21h/68h) and unlocking wait** until the server has everything
+  on its disk. Until then nobody else sees any of the changes; then they see all of them.
+- Files that were closed but not completely sent when the line or the power failed are sent when
+  the line is back or ECNET is loaded again with the same server and cache. A file that a program
+  had still open when the power failed keeps its old contents.
+- If somebody else changed the file on the host in the meantime, that version stays and ours is
+  stored beside it as `NAME.C01`. The program gets an error, and `ECNET` shows the name.
+- DOS turns every error of "close" into 6 (invalid handle). INT 21h/59h has the real one.
+- After the server was started anew, or the line was dead for more than two minutes, open files are
+  opened again and sent once more. Files with locks get an error, because others may
+  have changed them.
+- Without a cache an open file does not survive that either.
 
 ### The cache
 
@@ -80,6 +99,7 @@ switching the computer off.
 | --- | --- |
 | `ecnet.c` | command line, loading and unloading; not resident |
 | `ecredir.c` | the drive: DOS's network redirector, INT 2Fh AH=11h |
+| `ecwrite.c`, `ecfile.h` | open files, sending in the background |
 | `eccache.c` | the cache |
 | `i_cache.c` | makes or finds the cache file; not resident |
 | `ecres.asm` | the INT 2Fh handler, "not ready", the layout in memory |
@@ -89,7 +109,9 @@ switching the computer off.
 | `ecmodem.c` | dialing and hanging up |
 | `ectest.c` | `ECTEST`: test of the line: speed, errors, CPU load |
 | `ecdtest.c` | `ECDTEST N: C:\REF`: compares the drive with a copy of the served folder |
-| `emutest.py` | runs both in the emulated EC 1834, also with a bad or slow line |
+| `ecwtest.c` | `ECWTEST N:\W C:\W`: writes, renames, locks... on the drive and on a local one and compares |
+| `emutest.py` | runs these in the emulated EC 1834, also with a bad or slow line |
+| `emuwrite.py` | what becomes of files when the power, the line or the server's disk fails, or others change them |
 | `emucache.py` | looks for wrong data from the cache: files changed meanwhile, power failure |
 
 **ASKORG must not be loaded**: the program works with the ASK itself, and only with

@@ -165,8 +165,6 @@ static void refused(void)
     struct find_t x;
 
     sprintf(p, "%s\\NEW.TXT", drive);
-    check(_dos_creatnew(p, 0, &f) == 5, "create must be refused", p);
-    check(_dos_creat(p, 0, &f) == 5, "create must be refused", p);
     check(_dos_open(p, O_RDONLY, &f) == 2, "missing file", p);
     check(_dos_open(p, O_RDWR, &f) == 2, "missing file", p);
     check(_dos_findfirst(p, 0, &x) == 18, "missing file, search", p);
@@ -175,16 +173,10 @@ static void refused(void)
     check(_dos_findfirst(p, 0, &x) == 3, "missing directory, search", p);
     sprintf(p, "%s\\NODIR", drive);
     check(chdir(p) != 0, "chdir to a missing directory", p);
-    check(mkdir(p) != 0, "mkdir must be refused", p);
     sprintf(p, "%s\\SUB", drive);
     check(rmdir(p) != 0, "rmdir must be refused", p);
     sprintf(p, "%s\\HELLO.TXT", drive);
     check(chdir(p) != 0, "chdir to a file", p);
-    check(_dos_open(p, O_RDWR, &f) == 5, "writing must be refused", p);
-    check(_dos_setfileattr(p, 1) == 5, "attributes must be refused", p);
-    check(remove(p) != 0, "deleting must be refused", p);
-    sprintf(b, "%s\\X.TXT", drive);
-    check(rename(p, b) != 0, "renaming must be refused", p);
     check(_dos_open(p, O_RDONLY, &f) == 0, "open", p);
     g = dup(f);
     check(_dos_read(f, a, 3, &n) == 0 && n == 3, "read", p);

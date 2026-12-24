@@ -8,8 +8,8 @@
 The client dials in with a modem that takes an IP address as the number
 (Zimodem, 86Box's modem): ATDT address:1834.  See README.md and PROTOCOL.md.
 """
-import argparse, collections, errno, hashlib, hmac, os, select, shutil, signal, socket, stat, struct
-import sys, tempfile, time
+import argparse, collections, errno, hashlib, hmac, os, random, re, select, shutil, signal, socket, stat, struct
+import sys, tempfile, threading, time
 from ecnet_link import Link, SYN, F_RETRY, F_ERROR
 from ecnet_proto import *
 
@@ -68,7 +68,7 @@ def dos_error(e):
     return DosError({errno.ENOENT: E_NOFILE, errno.ENOTDIR: E_NOPATH, errno.EACCES: E_DENIED,
                      errno.EPERM: E_DENIED, errno.EROFS: E_DENIED, errno.EISDIR: E_DENIED,
                      errno.ENOTEMPTY: E_DENIED, errno.EEXIST: E_EXISTS, errno.ENOSPC: E_FULL,
-                     errno.EDQUOT: E_FULL}.get(e.errno, E_GENERAL))
+                     errno.EDQUOT: E_FULL, errno.EFBIG: E_FULL}.get(e.errno, E_GENERAL))
 
 
 def digest_pages(chunks):
@@ -309,7 +309,8 @@ class Session:
     def __init__(s, client, boot, name):
         s.client, s.boot, s.name = client, boot, name
         s.peer, s.lost_at = None, 0.0
-        s.handles, s.last = {}, 0
+        s.handles = {}
+        s.last = random.randrange(0xFFFE)        # a handle from an earlier session must not fit by chance
         s.replies = collections.OrderedDict()    # request -> (type, flags, data)
         s.pending = {}                           # file -> (serial, node, ext) not confirmed yet
         s.serial = 0
@@ -328,7 +329,7 @@ class Server:
         s.vol = Volume(root, label)
         s.password, s.log, s.clock = password, log, clock
         s.nodes, s.ids = {}, {}                  # path -> Node, file number -> path
-        s.sessions = {}                          # client number -> Session
+        s.sessions = {}                          # (client, boot) -> Session
         s.digests = collections.OrderedDict()    # path -> (signature, whole, pages)
         s.scanned = 0.0
         s.tmp = tempfile.TemporaryDirectory(prefix='ecnetd-')
@@ -402,7 +403,7 @@ class Server:
     def end_session(s, ses):
         for n in list(ses.handles):
             s.drop(ses, n)
-        s.sessions.pop(ses.client, None)
+        s.sessions.pop((ses.client, ses.boot), None)
 
     def drop(s, ses, n):
         """forget a handle and what was not committed"""
@@ -620,14 +621,14 @@ class Server:
                 s.vol.set_attr(path, attr)
             node.sig = signature(path)
             h.created = True
-        whole = hashlib.md5().digest() if h.limit == 0 else s.digest(node)[0]
+        whole = s.digest(node)[0]
         n = ses.add(h)
         h.base_ext = node.ext
         node.handles.append(h)
         s.nodes[path] = node
         st = os.stat(path)
         return struct.pack('<HBIBHHI16s', n, EXISTING if action == EXISTING else REPLACE if there else NEW,
-                           node.id, s.vol.attr(path, st), *dos_time(st.st_mtime), h.size(node.size), whole)
+                           node.id, s.vol.attr(path, st), *dos_time(st.st_mtime), node.size, whole)
 
     def op_opendir(s, ses, d):
         path = s.vol.find(d)
@@ -643,17 +644,16 @@ class Server:
             raise DosError(E_LOCK)
 
     def op_read(s, ses, d):
-        n, page, count = struct.unpack('<HIB', d)
+        n, page, count = struct.unpack_from('<HIB', d)
+        first, length = struct.unpack('<II', d[7:]) if len(d) > 7 else (page * PAGE, count * PAGE)
         if not 1 <= count <= 8:
             raise DosError(E_PARAM)
         h = ses.handles.get(n)
         if isinstance(h, DirHandle):
             return h.data[page * PAGE:(page + count) * PAGE]
-        h = s.file(ses, n)
-        if not h.read:
-            raise DosError(E_DENIED)
+        h = s.file(ses, n)                       # also if it is only open for writing: to fill up pages
         s.refresh(h.node)
-        s.check_locks(h, page * PAGE, (page + count) * PAGE)
+        s.check_locks(h, first, first + length)
         for _ in range(3):
             ext = h.node.ext
             with s.base(h) as f:
@@ -736,15 +736,17 @@ class Server:
             if close and e.code == E_CONFLICT:
                 s.drop(ses, n)
             raise
-        node = h.node
-        if node.sig is None:                     # deleted on the host, and we changed nothing
-            out = struct.pack('<IHH16s', 0, 0, 0x21, hashlib.md5().digest())
-        else:
-            whole = s.digest(node)[0]
-            out = struct.pack('<IHH16s', node.size, *dos_time(node.sig[2] / 1e9), whole)
+        out = s.state(h.node)
         if close:
             s.drop(ses, n)
         return out
+
+    def state(s, node):
+        """the answer to COMMIT, CLOSE and UNLOCK"""
+        if node.sig is None:                     # deleted on the host, and we changed nothing
+            return struct.pack('<IHH16s', 0, 0, 0x21, hashlib.md5().digest())
+        whole = s.digest(node)[0]
+        return struct.pack('<IHH16s', node.size, *dos_time(node.sig[2] / 1e9), whole)
 
     def op_close(s, ses, d):
         n = struct.unpack_from('<H', d)[0]
@@ -778,7 +780,7 @@ class Server:
             h.node.locks.remove(lock)
             raise
         h.node.locks.remove(lock)
-        return b''
+        return s.state(h.node)
 
     def closed(s, path):
         """path, unless something in it is open"""
@@ -928,15 +930,16 @@ class Peer:
         if not hmac.compare_digest(d[9:], s.server.password.encode('cp437')):
             s.closing = True
             raise DosError(E_PASSWORD)
-        ses = s.server.sessions.get(client)
+        ses = s.server.sessions.get((client, boot))
         if s.session and s.session is not ses:
             s.detach()
-        if ses and ses.boot != boot:
-            s.server.end_session(ses)            # the computer was restarted
-            ses = None
+        for o in list(s.server.sessions.values()):
+            if o.client == client and o.boot != boot and not o.peer:
+                s.server.end_session(o)          # the computer was restarted.  With a connection it is another
+                                                 # one that has the same number, from a copy of the disk
         resumed = ses is not None
         if not ses:
-            ses = s.server.sessions[client] = Session(client, boot, s.name)
+            ses = s.server.sessions[client, boot] = Session(client, boot, s.name)
         elif ses.peer and ses.peer is not s:
             ses.peer.session = None              # it calls again before we noticed that it was gone
             ses.peer.closing = True
@@ -1016,6 +1019,20 @@ class Listener:
         s.log(f'{peer.name}: disconnected, {peer.link.stats}')
 
 
+def remove_old(root, log):
+    """temporary files of a server that was killed; those of today may belong to another one"""
+    for d, _, files in os.walk(root):
+        for n in files:
+            if re.fullmatch(re.escape(TEMP) + '[a-z0-9_]{8}', n):
+                p = os.path.join(d, n)
+                try:
+                    if time.time() - os.stat(p).st_ctime > 86400:
+                        os.unlink(p)
+                        log(f'removed {p}, left over from a server that was killed')
+                except OSError:
+                    pass
+
+
 def main():
     ap = argparse.ArgumentParser(description='Serve a folder as a network drive to ECNET, the DOS client.')
     ap.add_argument('folder')
@@ -1042,6 +1059,7 @@ def main():
         l = Listener(server, (host, port), log)
     except OSError as e:
         sys.exit(f'{a.listen}: {e.strerror}')
+    threading.Thread(target=remove_old, args=(server.vol.root, log), daemon=True).start()
     log(f'serving {server.vol.root} on {l.address[0]}:{l.address[1]}')
     if not a.password and not host.startswith('127.'):
         log('no password: everyone who can reach this address can read and change the folder')

@@ -68,6 +68,7 @@ void     GATE __cdecl rx_flush(void);
 int      __cdecl rx_frame(void);
 void     GATE __cdecl tx_putc(int c);
 unsigned __cdecl tx_used(void);
+void     __cdecl tx_flush(void);
 void     __cdecl tx_frame(void *head, const void __far *a, unsigned na, const void __far *b, unsigned nb);
 void     GATE __cdecl far_copy(void __far *to, const void __far *from, unsigned n);
 
@@ -77,7 +78,7 @@ enum { HELLO = 0x10, PING, BYE, STAT = 0x18, DISKSPACE,
        MKDIR = 0x30, RMDIR, DELETE, RENAME, SETATTR, INVALIDATE = 0x40 };
 
 #define MAXDATA    132
-#define MAXPENDING 8
+#define MAXPENDING 8                /* and PING, HELLO */
 
 /* A request. The caller fills in the first part and leaves everything, also
    the memory it points to, alone until state is R_DONE. */
@@ -96,14 +97,19 @@ struct request {
     volatile byte    state;
     byte             error;         /* code from the server, 0 = none */
     word             got;           /* length of the answer, also if it is longer than max */
-    byte             number;
+    byte             number, retry;
+    word             order;
 };
+#define E_GONE 0xFD                 /* our own error: the server has forgotten the handles */
+
 
 /* link_state */
 #define LINK_OFF  0                 /* the program talks to the modem itself */
 #define LINK_CALL 1                 /* SYN sent */
 #define LINK_UP   2
-#define LINK_DEAD 3                 /* no acknowledgement for 30 seconds */
+#define LINK_DEAD 3                 /* no acknowledgement for 30 seconds; the next call comes later */
+#define LINK_DIAL 4                 /* calling again */
+#define LINK_HELLO 5
 extern volatile byte link_state;
 
 struct link_stat {
@@ -116,6 +122,16 @@ void GATE link_init(void);               /* once, before ask_on */
 void GATE link_start(dword nonce);
 void GATE link_stop(void);
 int GATE link_send(struct request *r);  /* 0 = 8 are open already */
+
+/* Calling again after the line was lost, by the interrupt part.  After it, all
+   requests without an answer are repeated, or get E_GONE. */
+extern const char    *link_address;     /* 0 = do not */
+extern struct request link_hello;       /* filled in and sent once by the loader */
+extern byte           link_welcome[12]; /* its answer */
+extern char           link_password[32];
+extern volatile byte  link_hurry;       /* call now, if the line is dead */
+extern volatile byte  link_lost;        /* the server has forgotten the handles */
+int  link_cancel(struct request *r);    /* only while the line is dead; 0 = it is not */
 
 /* called by the interrupt part, must be short and without DOS */
 extern void (*link_changed)(dword id);
